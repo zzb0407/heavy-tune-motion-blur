@@ -1,25 +1,192 @@
-// obs-motion-blur — Real-time Motion Blur filter for OBS Studio
-// Principle: temporal accumulation.
-//   output = lerp(current_frame, previous_output, blur_amount)
-// Previous output is kept in a gs_texrender target and blended in the
-// shader (data/motion-blur.effect). Static pixels are protected by
-// motion_threshold, so UI / text does not ghost.
+// heavy-tune-motion-blur — Real-time Motion Blur filter for OBS Studio
+// v1.0.2: dense optical flow (HLSL pyramid Lucas-Kanade, original
+// implementation) + vector-guided temporal sampling.
 //
-// Based on the public OBS filter pattern (obs_source_info,
-// OBS_SOURCE_TYPE_FILTER, obs_source_process_filter_begin/end) and the
-// feedback technique used by obs-shaderfilter's motion_blur.shader
-// (previous_output texture). See README.md for details.
+// Pipeline per frame (shaders in data/motion-blur.effect):
+//   1. capture the source into texrender_cur
+//   2. build a 3-level grayscale pyramid (1/4, 1/8, 1/16) for the
+//      current frame (and the previous frame on the first frame)
+//   3. Lucas-Kanade solve, coarse-to-fine, BACKWARD flow (current ->
+//      previous) and FORWARD flow (previous -> current), one solve per
+//      level per direction
+//   4. dilate the backward flow (max-magnitude 9x9) so trails extend
+//      past object silhouettes
+//   5. scene-cut score (1x1): mean LK residual + mean gray difference
+//   6. vector-guided sampling: N taps along each pixel's flow vector
+//      from the PREVIOUS frame, span = |flow| * shutter / 360
+//   7. draw the result to screen; swap history buffers
+//
+// The old temporal-accumulation blend survives ONLY as the fallback
+// path (technique "Fallback") when the flow pipeline cannot run, and
+// per-pixel when a flow vector is invalid. It is never presented as
+// flow output: the fallback logs a warning once and the properties
+// panel says so.
+//
+// Stage 0 fixes (kept): the output renders into a separate
+// texrender_out, never into a texrender being sampled, and
+// obs_source_process_filter_end is called with the default effect
+// passed into video_render, never with the unset-param blur effect.
 
 #include "motion-blur-filter.h"
 
 #include <obs.h>
 #include <util/dstr.h>
+#include <util/vec2.h>
 
 #define SETTING_BLUR_AMOUNT "blur_amount"
 #define SETTING_SHUTTER "shutter_degrees"
 #define SETTING_THRESHOLD "motion_threshold"
 #define SETTING_DECAY "decay"
 #define SETTING_ONLY_MOVING "only_when_moving"
+#define SETTING_DEBUG_MODE "debug_mode"
+#define SETTING_SAMPLING_QUALITY "sampling_quality"
+
+#define LOG_TAG "[heavy-tune-motion-blur]"
+#define CUT_RESET_THRESHOLD 0.25f
+#define TIMING_LOG_EVERY 600
+
+static int quality_to_taps(int q)
+{
+	switch (q) {
+	case 0:
+		return 4;
+	case 2:
+		return 12;
+	case 3:
+		return 16;
+	case 1:
+	default:
+		return 8;
+	}
+}
+
+static void set_tex(gs_eparam_t *p, gs_texture_t *tex)
+{
+	if (p && tex)
+		gs_effect_set_texture(p, tex);
+}
+
+static void set_float(gs_eparam_t *p, float v)
+{
+	if (p)
+		gs_effect_set_float(p, v);
+}
+
+static void set_vec2_param(gs_eparam_t *p, float x, float y)
+{
+	if (!p)
+		return;
+	struct vec2 v;
+	vec2_set(&v, x, y);
+	gs_effect_set_vec2(p, &v);
+}
+
+// Draw one fullscreen pass into a texrender. The sprite texture must
+// be the same texture bound to the effect's "image" uniform:
+// gs_draw_sprite binds its argument to "image".
+static bool draw_pass(gs_texrender_t *target, uint32_t w, uint32_t h,
+		      gs_effect_t *fx, const char *tech,
+		      gs_texture_t *sprite)
+{
+	gs_texrender_reset(target);
+	if (!gs_texrender_begin(target, w, h))
+		return false;
+	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	while (gs_effect_loop(fx, tech)) {
+		gs_draw_sprite(sprite, 0, w, h);
+	}
+	gs_texrender_end(target);
+	return true;
+}
+
+// Small insertion sort for percentile computation (n <= 120).
+static double percentile_of(const double *vals, int n, double p)
+{
+	if (n <= 0)
+		return 0.0;
+	double sorted[TIMING_SAMPLES];
+	for (int i = 0; i < n; i++)
+		sorted[i] = vals[i];
+	for (int i = 1; i < n; i++) {
+		double key = sorted[i];
+		int j = i - 1;
+		while (j >= 0 && sorted[j] > key) {
+			sorted[j + 1] = sorted[j];
+			j--;
+		}
+		sorted[j + 1] = key;
+	}
+	int idx = (int)(p * (double)(n - 1));
+	if (idx < 0)
+		idx = 0;
+	if (idx >= n)
+		idx = n - 1;
+	return sorted[idx];
+}
+
+// Collect one completed GPU timer sample into its ring buffer.
+// Returns false when the data is not ready yet or unusable.
+static bool collect_timer(struct motion_blur_filter *f, gs_timer_t *timer,
+			  double *ring, int *index, int *count)
+{
+	uint64_t ticks = 0;
+	if (!timer || !gs_timer_get_data(timer, &ticks))
+		return false;
+	if (f->timer_freq == 0)
+		return false; // timestamp frequency not known yet
+	double ms = (double)ticks * 1000.0 / (double)f->timer_freq;
+	ring[*index] = ms;
+	*index = (*index + 1) % TIMING_SAMPLES;
+	if (*count < TIMING_SAMPLES)
+		(*count)++;
+	return true;
+}
+
+static void collect_timing(struct motion_blur_filter *f)
+{
+	// Timestamp frequency: the range yields it once its queries
+	// complete; until then GPU times stay in raw ticks and samples
+	// are dropped (the stats log says so).
+	if (f->timer_freq == 0 && f->timer_range) {
+		bool disjoint = false;
+		uint64_t freq = 0;
+		if (gs_timer_range_get_data(f->timer_range, &disjoint,
+					    &freq) &&
+		    !disjoint && freq > 0) {
+			f->timer_freq = freq;
+			blog(LOG_INFO,
+			     LOG_TAG " GPU timer frequency: %llu ticks/s",
+			     (unsigned long long)freq);
+		}
+	}
+	collect_timer(f, f->timer_flow, f->flow_ms, &f->flow_index,
+		      &f->flow_count);
+	collect_timer(f, f->timer_blur, f->blur_ms, &f->blur_index,
+		      &f->blur_count);
+}
+
+static void log_timing_stats(struct motion_blur_filter *f)
+{
+	if (f->flow_count < 10 || f->blur_count < 10) {
+		blog(LOG_INFO,
+		     LOG_TAG
+		     " GPU timing warming up (flow %d samples, blur %d samples, freq %s)",
+		     f->flow_count, f->blur_count,
+		     f->timer_freq ? "known" : "unknown");
+		return;
+	}
+	blog(LOG_INFO,
+	     LOG_TAG
+	     " GPU timing %ux%u: flow P50 %.2f ms P95 %.2f ms | blur P50 %.2f ms P95 %.2f ms | frames %llu rendered %llu skipped %llu",
+	     f->width, f->height,
+	     percentile_of(f->flow_ms, f->flow_count, 0.5),
+	     percentile_of(f->flow_ms, f->flow_count, 0.95),
+	     percentile_of(f->blur_ms, f->blur_count, 0.5),
+	     percentile_of(f->blur_ms, f->blur_count, 0.95),
+	     (unsigned long long)f->frame_counter,
+	     (unsigned long long)f->frames_rendered,
+	     (unsigned long long)f->frames_skipped);
+}
 
 static const char *filter_get_name(void *unused)
 {
@@ -42,6 +209,30 @@ static void filter_destroy(void *data)
 		gs_texrender_destroy(f->texrender_cur);
 	if (f->texrender_out)
 		gs_texrender_destroy(f->texrender_out);
+	if (f->texrender_prev_in)
+		gs_texrender_destroy(f->texrender_prev_in);
+	for (int i = 0; i < FLOW_LEVELS; i++) {
+		if (f->gray_cur[i])
+			gs_texrender_destroy(f->gray_cur[i]);
+		if (f->gray_prev[i])
+			gs_texrender_destroy(f->gray_prev[i]);
+		if (f->flow[i])
+			gs_texrender_destroy(f->flow[i]);
+	}
+	if (f->flow_fwd)
+		gs_texrender_destroy(f->flow_fwd);
+	if (f->flow_dil)
+		gs_texrender_destroy(f->flow_dil);
+	if (f->cut_tex)
+		gs_texrender_destroy(f->cut_tex);
+	if (f->cut_stage)
+		gs_stagesurface_destroy(f->cut_stage);
+	if (f->timer_flow)
+		gs_timer_destroy(f->timer_flow);
+	if (f->timer_blur)
+		gs_timer_destroy(f->timer_blur);
+	if (f->timer_range)
+		gs_timer_range_destroy(f->timer_range);
 	obs_leave_graphics();
 	bfree(f);
 }
@@ -58,12 +249,57 @@ static void filter_update(void *data, obs_data_t *settings)
 	f->decay = obs_data_get_double(settings, SETTING_DECAY);
 	f->only_when_moving =
 		obs_data_get_bool(settings, SETTING_ONLY_MOVING);
+	f->debug_mode = (int)obs_data_get_int(settings, SETTING_DEBUG_MODE);
+	f->sampling_quality =
+		(int)obs_data_get_int(settings, SETTING_SAMPLING_QUALITY);
 
-	// Shutter maps to an effective blend weight:
-	// 180° at 60fps ~= 1/120s exposure. Larger shutter -> more blur.
-	// We keep blur_amount as the user-facing control and let the
-	// shader use shutter only as a multiplier, clamped to [0, 1].
-	(void)f->shutter_degrees;
+	blog(LOG_INFO,
+	     LOG_TAG
+	     " update: blur=%.2f shutter=%.0f threshold=%.2f px/frame decay=%.2f only_moving=%d debug=%d taps=%d",
+	     f->blur_amount, f->shutter_degrees, f->motion_threshold,
+	     f->decay, f->only_when_moving ? 1 : 0, f->debug_mode,
+	     quality_to_taps(f->sampling_quality));
+}
+
+// Look up one effect parameter, warning when it is missing.
+static gs_eparam_t *find_param(gs_effect_t *fx, const char *name,
+			       bool *any_missing)
+{
+	gs_eparam_t *p = gs_effect_get_param_by_name(fx, name);
+	if (!p) {
+		*any_missing = true;
+		blog(LOG_WARNING, LOG_TAG " effect parameter missing: %s",
+		     name);
+	}
+	return p;
+}
+
+static void cache_effect_params(struct motion_blur_filter *f)
+{
+	gs_effect_t *fx = f->effect;
+	bool missing = false;
+	f->p_image = find_param(fx, "image", &missing);
+	f->p_image2 = find_param(fx, "image2", &missing);
+	f->p_prev_out = find_param(fx, "previous_output", &missing);
+	f->p_flow = find_param(fx, "flow", &missing);
+	f->p_flow_fwd = find_param(fx, "flow_fwd", &missing);
+	f->p_cut_tex = find_param(fx, "cut_tex", &missing);
+	f->p_texel = find_param(fx, "texel", &missing);
+	f->p_use_init = find_param(fx, "use_init", &missing);
+	f->p_blur = find_param(fx, "blur_amount", &missing);
+	f->p_shutter = find_param(fx, "shutter", &missing);
+	f->p_threshold = find_param(fx, "motion_threshold", &missing);
+	f->p_decay = find_param(fx, "decay", &missing);
+	f->p_only_moving = find_param(fx, "only_when_moving", &missing);
+	f->p_debug = find_param(fx, "debug_mode", &missing);
+	f->p_taps = find_param(fx, "sample_taps", &missing);
+	f->p_first_frame = find_param(fx, "first_frame", &missing);
+	if (missing) {
+		f->flow_available = false;
+		blog(LOG_WARNING,
+		     LOG_TAG
+		     " flow pipeline DISABLED: one or more effect parameters are missing (see warnings above); using temporal-accumulation fallback");
+	}
 }
 
 static void *filter_create(obs_data_t *settings, obs_source_t *source)
@@ -72,21 +308,68 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 		(struct motion_blur_filter *)bzalloc(sizeof(*f));
 	f->source = source;
 	f->first_frame = true;
+	f->flow_available = true;
 
 	obs_enter_graphics();
 	f->texrender_prev = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->texrender_cur = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->texrender_out = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->texrender_prev_in = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	for (int i = 0; i < FLOW_LEVELS; i++) {
+		f->gray_cur[i] = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		f->gray_prev[i] = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+		f->flow[i] = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	}
+	f->flow_fwd = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	f->flow_dil = gs_texrender_create(GS_RGBA16F, GS_ZS_NONE);
+	f->cut_tex = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->cut_stage = gs_stagesurface_create(1, 1, GS_RGBA);
+	f->timer_flow = gs_timer_create();
+	f->timer_blur = gs_timer_create();
+	f->timer_range = gs_timer_range_create();
+
+	// Prime the timestamp-frequency query once so its result is
+	// ready on later frames.
+	if (f->timer_range) {
+		gs_timer_range_begin(f->timer_range);
+		gs_timer_range_end(f->timer_range);
+	}
+
+	bool tex_ok = f->texrender_prev && f->texrender_cur &&
+		      f->texrender_out && f->texrender_prev_in &&
+		      f->flow_fwd && f->flow_dil && f->cut_tex &&
+		      f->cut_stage && f->timer_flow && f->timer_blur &&
+		      f->timer_range;
+	for (int i = 0; i < FLOW_LEVELS; i++) {
+		tex_ok = tex_ok && f->gray_cur[i] && f->gray_prev[i] &&
+			 f->flow[i];
+	}
+	if (!tex_ok) {
+		f->flow_available = false;
+		blog(LOG_WARNING,
+		     LOG_TAG
+		     " flow pipeline DISABLED: a texrender, stage surface or GPU timer failed to create; using temporal-accumulation fallback");
+	}
 
 	char *effect_path = obs_module_file("motion-blur.effect");
 	if (effect_path) {
 		f->effect = gs_effect_create_from_file(effect_path, NULL);
 		bfree(effect_path);
 	}
-	if (!f->effect)
+	if (!f->effect) {
+		f->flow_available = false;
 		blog(LOG_WARNING,
-		     "[obs-motion-blur] failed to load motion-blur.effect");
+		     LOG_TAG " failed to load motion-blur.effect");
+	} else {
+		blog(LOG_INFO, LOG_TAG " effect loaded: motion-blur.effect");
+		cache_effect_params(f);
+	}
 	obs_leave_graphics();
+
+	blog(LOG_INFO,
+	     LOG_TAG
+	     " created: flow pipeline %s (HLSL pyramid Lucas-Kanade; falls back to temporal accumulation when unavailable)",
+	     f->flow_available ? "available" : "UNAVAILABLE");
 
 	filter_update(f, settings);
 	return f;
@@ -96,9 +379,15 @@ static void filter_get_defaults(obs_data_t *settings)
 {
 	obs_data_set_default_double(settings, SETTING_BLUR_AMOUNT, 0.55);
 	obs_data_set_default_double(settings, SETTING_SHUTTER, 180.0);
-	obs_data_set_default_double(settings, SETTING_THRESHOLD, 0.02);
+	// v1.0.2: threshold is now a FLOW-MAGNITUDE threshold in px/frame,
+	// not the old RGB-difference threshold (old values were 0.0-0.2).
+	// 1.0 px/frame keeps genuinely static pixels sharp while letting
+	// slow motion blur.
+	obs_data_set_default_double(settings, SETTING_THRESHOLD, 1.0);
 	obs_data_set_default_double(settings, SETTING_DECAY, 0.85);
 	obs_data_set_default_bool(settings, SETTING_ONLY_MOVING, true);
+	obs_data_set_default_int(settings, SETTING_DEBUG_MODE, 0);
+	obs_data_set_default_int(settings, SETTING_SAMPLING_QUALITY, 1);
 }
 
 static obs_properties_t *filter_get_properties(void *data)
@@ -115,13 +404,250 @@ static obs_properties_t *filter_get_properties(void *data)
 					90.0, 360.0, 1.0);
 	obs_properties_add_float_slider(props, SETTING_THRESHOLD,
 					obs_module_text("MotionThreshold"),
-					0.0, 0.2, 0.001);
+					0.0, 8.0, 0.1);
+	obs_property_t *list = obs_properties_add_list(
+		props, SETTING_SAMPLING_QUALITY,
+		obs_module_text("SamplingQuality"), OBS_COMBO_TYPE_LIST,
+		OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(list,
+				  obs_module_text("SamplingQuality.Low"), 0);
+	obs_property_list_add_int(list,
+				  obs_module_text("SamplingQuality.Medium"),
+				  1);
+	obs_property_list_add_int(list,
+				  obs_module_text("SamplingQuality.High"), 2);
+	obs_property_list_add_int(list,
+				  obs_module_text("SamplingQuality.Ultra"),
+				  3);
+	list = obs_properties_add_list(props, SETTING_DEBUG_MODE,
+				       obs_module_text("DebugMode"),
+				       OBS_COMBO_TYPE_LIST,
+				       OBS_COMBO_FORMAT_INT);
+	obs_property_list_add_int(list,
+				  obs_module_text("DebugMode.Off"), 0);
+	obs_property_list_add_int(list,
+				  obs_module_text("DebugMode.Original"), 1);
+	obs_property_list_add_int(list,
+				  obs_module_text("DebugMode.Diff"), 2);
+	obs_property_list_add_int(list,
+				  obs_module_text("DebugMode.Flow"), 3);
+	obs_property_list_add_int(list,
+				  obs_module_text("DebugMode.Blurred"), 4);
+	obs_properties_add_bool(props, SETTING_ONLY_MOVING,
+				obs_module_text("OnlyWhenMoving"));
 	obs_properties_add_float_slider(props, SETTING_DECAY,
 					obs_module_text("Decay"), 0.5,
 					0.99, 0.01);
-	obs_properties_add_bool(props, SETTING_ONLY_MOVING,
-				obs_module_text("OnlyWhenMoving"));
+	obs_properties_add_text(props, "flow_note",
+				obs_module_text("FlowNote"), OBS_TEXT_INFO);
 	return props;
+}
+
+// ---- shader passes (all called from filter_video_render) ----
+
+// Build the 3-level gray pyramid from src (levels 1/4, 1/8, 1/16).
+static bool build_gray_pyramid(struct motion_blur_filter *f,
+			       gs_texture_t *src, gs_texrender_t **gray)
+{
+	gs_effect_t *fx = f->effect;
+	set_tex(f->p_image, src);
+	if (!draw_pass(gray[0], f->pyr_w[0], f->pyr_h[0], fx, "Gray", src))
+		return false;
+	gs_texture_t *g0 = gs_texrender_get_texture(gray[0]);
+	set_tex(f->p_image, g0);
+	if (!draw_pass(gray[1], f->pyr_w[1], f->pyr_h[1], fx, "Gray", g0))
+		return false;
+	gs_texture_t *g1 = gs_texrender_get_texture(gray[1]);
+	set_tex(f->p_image, g1);
+	if (!draw_pass(gray[2], f->pyr_w[2], f->pyr_h[2], fx, "Gray", g1))
+		return false;
+	return true;
+}
+
+// One Lucas-Kanade solve at one pyramid level. i0/i1 are the gray
+// textures at that level; init_tex is the coarser level's flow (NULL
+// for the coarsest level); out receives (flow.x, flow.y, residual, 0)
+// in this level's pixels.
+static bool lk_level(struct motion_blur_filter *f, int level,
+		     gs_texture_t *i0, gs_texture_t *i1,
+		     gs_texture_t *init_tex, bool use_init,
+		     gs_texrender_t *out)
+{
+	uint32_t w = f->pyr_w[level];
+	uint32_t h = f->pyr_h[level];
+	set_tex(f->p_image, i0);
+	set_tex(f->p_image2, i1);
+	set_tex(f->p_flow, init_tex);
+	set_vec2_param(f->p_texel, 1.0f / (float)w, 1.0f / (float)h);
+	set_float(f->p_use_init, use_init ? 1.0f : 0.0f);
+	return draw_pass(out, w, h, f->effect, "LK", i0);
+}
+
+// Full flow section: backward LK (current -> previous), forward LK
+// (previous -> current), dilation, cut score. Assumes the gray
+// pyramids are already built. Returns false on any pass failure.
+static bool run_flow(struct motion_blur_filter *f)
+{
+	gs_texture_t *gc0 = gs_texrender_get_texture(f->gray_cur[0]);
+	gs_texture_t *gc1 = gs_texrender_get_texture(f->gray_cur[1]);
+	gs_texture_t *gc2 = gs_texrender_get_texture(f->gray_cur[2]);
+	gs_texture_t *gp0 = gs_texrender_get_texture(f->gray_prev[0]);
+	gs_texture_t *gp1 = gs_texrender_get_texture(f->gray_prev[1]);
+	gs_texture_t *gp2 = gs_texrender_get_texture(f->gray_prev[2]);
+	if (!gc0 || !gc1 || !gc2 || !gp0 || !gp1 || !gp2)
+		return false;
+
+	// Backward flow (current -> previous): coarse to fine.
+	if (!lk_level(f, 2, gc2, gp2, NULL, false, f->flow[2]))
+		return false;
+	gs_texture_t *fl2 = gs_texrender_get_texture(f->flow[2]);
+	if (!lk_level(f, 1, gc1, gp1, fl2, true, f->flow[1]))
+		return false;
+	gs_texture_t *fl1 = gs_texrender_get_texture(f->flow[1]);
+	if (!lk_level(f, 0, gc0, gp0, fl1, true, f->flow[0]))
+		return false;
+
+	// Forward flow (previous -> current), for consistency checking.
+	if (!lk_level(f, 2, gp2, gc2, NULL, false, f->flow[2]))
+		return false;
+	fl2 = gs_texrender_get_texture(f->flow[2]);
+	if (!lk_level(f, 1, gp1, gc1, fl2, true, f->flow[1]))
+		return false;
+	fl1 = gs_texrender_get_texture(f->flow[1]);
+	if (!lk_level(f, 0, gp0, gc0, fl1, true, f->flow_fwd))
+		return false;
+
+	// Dilate the backward level-0 flow (max magnitude, 9x9).
+	gs_texture_t *fl0 = gs_texrender_get_texture(f->flow[0]);
+	uint32_t w0 = f->pyr_w[0];
+	uint32_t h0 = f->pyr_h[0];
+	set_tex(f->p_image, fl0);
+	set_vec2_param(f->p_texel, 1.0f / (float)w0, 1.0f / (float)h0);
+	if (!draw_pass(f->flow_dil, w0, h0, f->effect, "Dilate", fl0))
+		return false;
+
+	// Scene-cut score (1x1) from the coarsest gray levels and the
+	// forward level-2 residual (flow[2] still holds it).
+	set_tex(f->p_image, gc2);
+	set_tex(f->p_image2, gp2);
+	set_tex(f->p_flow, fl2);
+	if (!draw_pass(f->cut_tex, 1, 1, f->effect, "CutScore", gc2))
+		return false;
+	return true;
+}
+
+// Vector-guided blur pass + draw to screen. Returns false on failure.
+// On the first frame the history textures are still empty, so they
+// are substituted with the current frame (the first_frame uniform
+// forces the blur weight to 0 anyway).
+static bool run_blur(struct motion_blur_filter *f, gs_texture_t *cur_tex,
+		     uint32_t width, uint32_t height)
+{
+	gs_texture_t *prev_in =
+		gs_texrender_get_texture(f->texrender_prev_in);
+	gs_texture_t *prev_out =
+		gs_texrender_get_texture(f->texrender_prev);
+	gs_texture_t *flow_dil = gs_texrender_get_texture(f->flow_dil);
+	gs_texture_t *flow_fwd = gs_texrender_get_texture(f->flow_fwd);
+	gs_texture_t *cut = gs_texrender_get_texture(f->cut_tex);
+	if (!flow_dil || !flow_fwd || !cut)
+		return false;
+	if (!prev_in)
+		prev_in = cur_tex;
+	if (!prev_out)
+		prev_out = cur_tex;
+
+	set_tex(f->p_image, cur_tex);
+	set_tex(f->p_image2, prev_in);
+	set_tex(f->p_prev_out, prev_out);
+	set_tex(f->p_flow, flow_dil);
+	set_tex(f->p_flow_fwd, flow_fwd);
+	set_tex(f->p_cut_tex, cut);
+	set_vec2_param(f->p_texel, 1.0f / (float)width,
+		       1.0f / (float)height);
+	set_float(f->p_blur, (float)f->blur_amount);
+	set_float(f->p_shutter, (float)f->shutter_degrees);
+	set_float(f->p_threshold, (float)f->motion_threshold);
+	set_float(f->p_only_moving, f->only_when_moving ? 1.0f : 0.0f);
+	set_float(f->p_debug, (float)f->debug_mode);
+	set_float(f->p_taps, (float)quality_to_taps(f->sampling_quality));
+	set_float(f->p_first_frame, f->first_frame ? 1.0f : 0.0f);
+
+	if (!draw_pass(f->texrender_out, width, height, f->effect, "Blur",
+		       cur_tex))
+		return false;
+
+	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_out);
+	if (!out_tex)
+		return false;
+	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	while (gs_effect_loop(def, "Draw")) {
+		gs_draw_sprite(out_tex, 0, width, height);
+	}
+	return true;
+}
+
+// Temporal-accumulation fallback (the v1.0.1 blend). Used ONLY when
+// the flow pipeline cannot run. Never presented as flow output.
+static bool run_fallback(struct motion_blur_filter *f,
+			 gs_texture_t *cur_tex, uint32_t width,
+			 uint32_t height)
+{
+	gs_texture_t *prev_tex =
+		f->first_frame
+			? cur_tex
+			: gs_texrender_get_texture(f->texrender_prev);
+	if (!prev_tex)
+		return false;
+
+	set_tex(f->p_image, cur_tex);
+	set_tex(f->p_prev_out, prev_tex);
+	set_float(f->p_blur, (float)f->blur_amount);
+	set_float(f->p_decay, (float)f->decay);
+
+	if (!draw_pass(f->texrender_out, width, height, f->effect,
+		       "Fallback", cur_tex))
+		return false;
+
+	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_out);
+	if (!out_tex)
+		return false;
+	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	while (gs_effect_loop(def, "Draw")) {
+		gs_draw_sprite(out_tex, 0, width, height);
+	}
+	return true;
+}
+
+// Read back the PREVIOUS frame's staged cut score (async, one frame
+// of latency) and stage this frame's score for the next frame.
+// On a cut, queue a history reset for the next frame; the in-shader
+// cut factor already suppressed blur on the cut frame itself.
+static void handle_cut_readback(struct motion_blur_filter *f)
+{
+	if (!f->cut_stage)
+		return;
+	if (f->cut_staged) {
+		uint8_t *data = NULL;
+		uint32_t linesize = 0;
+		if (gs_stagesurface_map(f->cut_stage, &data, &linesize) &&
+		    data) {
+			float score = (float)data[0] / 255.0f;
+			gs_stagesurface_unmap(f->cut_stage);
+			if (score > CUT_RESET_THRESHOLD) {
+				f->reset_pending = true;
+				blog(LOG_INFO,
+				     LOG_TAG
+				     " scene cut detected (score %.2f), history reset queued for next frame",
+				     (double)score);
+			}
+		}
+	}
+	gs_texture_t *cut = gs_texrender_get_texture(f->cut_tex);
+	if (cut) {
+		gs_stage_texture(f->cut_stage, cut);
+		f->cut_staged = true;
+	}
 }
 
 static void filter_video_render(void *data, gs_effect_t *effect)
@@ -137,107 +663,160 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	if (!width || !height)
 		return;
 
+	f->frame_counter++;
+
+	// Collect the previous frame's GPU timing samples (async).
+	collect_timing(f);
+
 	if (width != f->width || height != f->height) {
 		f->width = width;
 		f->height = height;
+		f->pyr_w[0] = (width + 3) / 4;
+		f->pyr_h[0] = (height + 3) / 4;
+		f->pyr_w[1] = (width + 7) / 8;
+		f->pyr_h[1] = (height + 7) / 8;
+		f->pyr_w[2] = (width + 15) / 16;
+		f->pyr_h[2] = (height + 15) / 16;
 		f->first_frame = true;
+		blog(LOG_INFO,
+		     LOG_TAG
+		     " source size %ux%u, flow pyramid %ux%u / %ux%u / %ux%u",
+		     width, height, f->pyr_w[0], f->pyr_h[0], f->pyr_w[1],
+		     f->pyr_h[1], f->pyr_w[2], f->pyr_h[2]);
+	}
+	if (f->reset_pending) {
+		f->first_frame = true;
+		f->reset_pending = false;
+	}
+
+	// Throttled diagnostics: first 5 frames, then every 600th.
+	if (f->frame_counter <= 5 ||
+	    f->frame_counter % TIMING_LOG_EVERY == 0) {
+		blog(LOG_INFO,
+		     LOG_TAG
+		     " frame %llu %ux%u debug=%d taps=%d flow=%s rendered=%llu skipped=%llu",
+		     (unsigned long long)f->frame_counter, width, height,
+		     f->debug_mode, quality_to_taps(f->sampling_quality),
+		     f->flow_available ? "on" : "fallback",
+		     (unsigned long long)f->frames_rendered,
+		     (unsigned long long)f->frames_skipped);
+		if (f->frame_counter % TIMING_LOG_EVERY == 0)
+			log_timing_stats(f);
 	}
 
 	// 1. Render the source into texrender_cur.
 	// NOTE: obs_source_process_filter_begin has already rendered the
 	// target into OBS's internal filter texrender; we capture it a
-	// second time into texrender_cur because the blend pass needs the
-	// input frame as a texture. That is one redundant pass, kept for
-	// now — correctness first, optimize later.
+	// second time into texrender_cur because the flow passes need
+	// the input frame as a texture. That is one redundant pass, kept
+	// for now — correctness first, optimize later.
 	if (!obs_source_process_filter_begin(f->source, GS_RGBA,
-					     OBS_ALLOW_DIRECT_RENDERING))
+					     OBS_ALLOW_DIRECT_RENDERING)) {
+		f->frames_skipped++;
 		return;
-
-	gs_texrender_reset(f->texrender_cur);
-	if (gs_texrender_begin(f->texrender_cur, width, height)) {
-		gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f,
-			 100.0f);
-		obs_source_video_render(target);
-		gs_texrender_end(f->texrender_cur);
 	}
 
-	// 2. Finalize the filter exactly as OBS documents it: end() draws
-	// the filter's internal texrender (the raw input frame) with the
-	// default effect passed into video_render. The custom blur effect
-	// must NEVER be passed to end() before its parameters are set —
-	// the old code did that, so the first pass ran with stale params.
-	// The raw frame drawn here is fully covered by the opaque blended
-	// output drawn in step 3, so it is only one wasted pass, not a
-	// visible artifact. If the blur effect failed to load, the raw
-	// frame drawn here is already the correct fallback output.
+	gs_texrender_reset(f->texrender_cur);
+	if (!gs_texrender_begin(f->texrender_cur, width, height)) {
+		f->frames_skipped++;
+		return;
+	}
+	gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
+	obs_source_video_render(target);
+	gs_texrender_end(f->texrender_cur);
+
+	// 2. Finalize the filter exactly as OBS documents it: end()
+	// draws the filter's internal texrender (the raw input frame)
+	// with the default effect passed into video_render. The custom
+	// blur effect must NEVER be passed to end() before its parameters
+	// are set — the old code did that, so the first pass ran with
+	// stale params. The raw frame drawn here is fully covered by the
+	// opaque output drawn in step 3/4, so it is only one wasted pass,
+	// not a visible artifact. If the blur effect failed to load, the
+	// raw frame drawn here is already the correct fallback output.
 	obs_source_process_filter_end(f->source, effect, width, height);
 
 	if (!f->effect)
 		return;
 
-	// 3. Blend current + previous output with the custom effect.
 	gs_texture_t *cur_tex = gs_texrender_get_texture(f->texrender_cur);
-	gs_texture_t *prev_tex =
-		f->first_frame ? cur_tex
-			       : gs_texrender_get_texture(f->texrender_prev);
-	f->first_frame = false;
+	if (!cur_tex)
+		return;
 
-	// STAGE 0 FIX (use-after-free): render the blend into
-	// texrender_out, NEVER into texrender_prev. prev_tex points into
-	// texrender_prev, and gs_texrender_reset() destroys the texture
-	// it points to — the old code reset texrender_prev and then
-	// sampled the destroyed texture, and also read and wrote the same
-	// texrender in one pass. cur / prev / out are three independent
-	// buffers; no pass reads and writes the same one.
-	gs_texrender_reset(f->texrender_out);
-	if (gs_texrender_begin(f->texrender_out, width, height)) {
-		gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f,
-			 100.0f);
-		gs_effect_t *fx = f->effect;
-		gs_eparam_t *p_image =
-			gs_effect_get_param_by_name(fx, "image");
-		gs_eparam_t *p_prev =
-			gs_effect_get_param_by_name(fx, "previous_output");
-		gs_eparam_t *p_blur =
-			gs_effect_get_param_by_name(fx, "blur_amount");
-		gs_eparam_t *p_thresh = gs_effect_get_param_by_name(
-			fx, "motion_threshold");
-		gs_eparam_t *p_decay =
-			gs_effect_get_param_by_name(fx, "decay");
+	bool use_flow = f->flow_available && width >= 64 && height >= 64;
+	if (!use_flow && !f->fallback_logged) {
+		blog(LOG_WARNING,
+		     LOG_TAG
+		     " flow pipeline unavailable (available=%d, size %ux%u) — using temporal-accumulation fallback; this is NOT optical flow",
+		     f->flow_available ? 1 : 0, width, height);
+		f->fallback_logged = true;
+	}
 
-		if (p_image)
-			gs_effect_set_texture(p_image, cur_tex);
-		if (p_prev)
-			gs_effect_set_texture(p_prev, prev_tex);
-		if (p_blur)
-			gs_effect_set_float(
-				p_blur, (float)f->blur_amount);
-		if (p_thresh)
-			gs_effect_set_float(
-				p_thresh, (float)f->motion_threshold);
-		if (p_decay)
-			gs_effect_set_float(p_decay, (float)f->decay);
+	// 3. Gray pyramid (always built, so a return to the flow path is
+	// seamless). On the first frame, both pyramids come from the
+	// current frame, so the flow is ~0 and the blur weight is forced
+	// to 0 by the first_frame uniform.
+	if (!build_gray_pyramid(f, cur_tex, f->gray_cur)) {
+		blog(LOG_ERROR, LOG_TAG " gray pyramid build failed");
+		f->first_frame = true;
+		return;
+	}
+	if (f->first_frame &&
+	    !build_gray_pyramid(f, cur_tex, f->gray_prev)) {
+		blog(LOG_ERROR,
+		     LOG_TAG " previous-frame gray pyramid build failed");
+		f->first_frame = true;
+		return;
+	}
 
-		while (gs_effect_loop(fx, "Draw")) {
-			gs_draw_sprite(cur_tex, 0, width, height);
+	// 4. Flow path or fallback, timed separately.
+	bool ok = false;
+	if (use_flow) {
+		if (f->timer_flow)
+			gs_timer_begin(f->timer_flow);
+		ok = run_flow(f);
+		if (f->timer_flow)
+			gs_timer_end(f->timer_flow);
+		if (ok) {
+			if (f->timer_blur)
+				gs_timer_begin(f->timer_blur);
+			ok = run_blur(f, cur_tex, width, height);
+			if (f->timer_blur)
+				gs_timer_end(f->timer_blur);
 		}
-		gs_texrender_end(f->texrender_out);
+		if (ok)
+			handle_cut_readback(f);
+	} else {
+		ok = run_fallback(f, cur_tex, width, height);
+	}
+	if (!ok) {
+		blog(LOG_ERROR,
+		     LOG_TAG " render pass failed (%s path), showing raw frame",
+		     use_flow ? "flow" : "fallback");
+		f->first_frame = true;
+		return;
 	}
 
-	// Draw the blended texture to screen
-	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_out);
-	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	while (gs_effect_loop(def, "Draw")) {
-		gs_draw_sprite(out_tex, 0, width, height);
-	}
-
-	// Ping-pong: this frame's blended output becomes next frame's
-	// "previous". The old texrender_out (now holding the stale
-	// previous-previous output) is reset before writing next frame,
-	// so no pass ever samples a texture being written.
-	gs_texrender_t *tmp = f->texrender_prev;
+	// 5. History swaps. cur / prev_in / prev / out are independent
+	// buffers; no pass reads and writes the same one (Stage 0 fix).
+	gs_texrender_t *tmp = f->gray_cur[0];
+	f->gray_cur[0] = f->gray_prev[0];
+	f->gray_prev[0] = tmp;
+	tmp = f->gray_cur[1];
+	f->gray_cur[1] = f->gray_prev[1];
+	f->gray_prev[1] = tmp;
+	tmp = f->gray_cur[2];
+	f->gray_cur[2] = f->gray_prev[2];
+	f->gray_prev[2] = tmp;
+	tmp = f->texrender_cur;
+	f->texrender_cur = f->texrender_prev_in;
+	f->texrender_prev_in = tmp;
+	tmp = f->texrender_prev;
 	f->texrender_prev = f->texrender_out;
 	f->texrender_out = tmp;
+
+	f->first_frame = false;
+	f->frames_rendered++;
 }
 
 void motion_blur_filter_register(void)

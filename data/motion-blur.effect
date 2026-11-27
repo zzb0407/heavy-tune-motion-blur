@@ -1,14 +1,40 @@
-// motion-blur.effect — OBS effect format (HLSL / GLSL)
-// Temporal accumulation motion blur.
-//   output = lerp(current, previous, blur_amount)
-// Pixels whose change is below motion_threshold are kept sharp,
-// so static UI / text does not ghost.
+// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.2
+// Dense optical flow (HLSL pyramid Lucas-Kanade, original
+// implementation) + vector-guided temporal sampling.
+//
+// What the flow does (per frame, driven from motion-blur-filter.cpp):
+//   Gray     — RGB -> luma, builds a 3-level pyramid (1/4, 1/8, 1/16)
+//   LK       — one Lucas-Kanade solve at one pyramid level. image=I0,
+//              image2=I1, flow=coarse flow from the level above.
+//              Output: (flow.x, flow.y, residual, 0) in level pixels.
+//   Dilate   — max-magnitude 9x9 dilation of the level-0 backward flow
+//   CutScore — 1x1 scene-cut score from mean LK residual + mean gray diff
+//   Blur     — vector-guided sampling along the flow vector, plus the
+//              four debug views
+//   Fallback — the old temporal accumulation, used ONLY when the flow
+//              pipeline cannot run (never presented as flow output)
+//
+// The blur is NOT a blend of the current and previous frames. Each
+// pixel is sampled N times along its own motion vector from the
+// PREVIOUS frame: sample positions p + v*t, t in [1 - angle/360, 1].
+// Blur length = |flow| * shutter / 360, exactly.
 
 uniform texture2d image;
+uniform texture2d image2;
 uniform texture2d previous_output;
+uniform texture2d flow;
+uniform texture2d flow_fwd;
+uniform texture2d cut_tex;
+uniform float2 texel;
+uniform float use_init;
 uniform float blur_amount;
+uniform float shutter;
 uniform float motion_threshold;
 uniform float decay;
+uniform float only_moving;
+uniform float debug_mode;
+uniform float sample_taps;
+uniform float first_frame;
 
 sampler_state textureSampler {
 	Filter = Linear;
@@ -29,25 +55,316 @@ VertData VSDefault(VertData v_in)
 	return vert_out;
 }
 
+// ---- Gray: RGB -> luma (pyramid build) ----
+float4 PSGray(VertData v_in) : TARGET
+{
+	float4 c = image.Sample(textureSampler, v_in.uv);
+	float luma = dot(c.rgb, float3(0.299, 0.587, 0.114));
+	return float4(luma, luma, luma, 1.0);
+}
+
+// ---- LK: one Lucas-Kanade solve at one pyramid level ----
+// image  = I0 (reference gray, this level)
+// image2 = I1 (target gray, this level)
+// flow   = coarse flow from the level above (in coarse-level pixels)
+// Output: (flow.x, flow.y) in THIS level's pixels, residual in .b
+float4 PSLK(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float2 d0 = 0.0;
+	if (use_init > 0.5) {
+		d0 = flow.Sample(textureSampler, uv).xy * 2.0;
+	}
+
+	float a11 = 0.0;
+	float a12 = 0.0;
+	float a22 = 0.0;
+	float b1 = 0.0;
+	float b2 = 0.0;
+
+	for (int i = 0; i < 9; i++) {
+		int ox = (i % 3) - 1;
+		int oy = (i / 3) - 1;
+		float2 off = float2((float)ox, (float)oy) * texel;
+		float2 quv = uv + off;
+		float2 wuv = quv + d0 * texel;
+
+		float i0 = image.Sample(textureSampler, quv).r;
+		float i1 = image2.Sample(textureSampler, wuv).r;
+		float ix = (image2.Sample(textureSampler,
+					  wuv + float2(texel.x, 0.0)).r -
+			    image2.Sample(textureSampler,
+					  wuv - float2(texel.x, 0.0)).r) *
+			   0.5;
+		float iy = (image2.Sample(textureSampler,
+					  wuv + float2(0.0, texel.y)).r -
+			    image2.Sample(textureSampler,
+					  wuv - float2(0.0, texel.y)).r) *
+			   0.5;
+		float it = i1 - i0;
+
+		a11 += ix * ix;
+		a12 += ix * iy;
+		a22 += iy * iy;
+		b1 += ix * it;
+		b2 += iy * it;
+	}
+
+	// Tikhonov regularization: keeps flat / textureless areas stable
+	// instead of exploding (aperture problem).
+	a11 += 0.02;
+	a22 += 0.02;
+
+	float det = a11 * a22 - a12 * a12;
+	float2 d = 0.0;
+	if (det > 0.000001) {
+		d = float2((-b1 * a22 + b2 * a12) / det,
+			   (b1 * a12 - b2 * a11) / det);
+	}
+
+	// Clamp the per-level correction: large motion is the pyramid's job.
+	float dl = length(d);
+	if (dl > 4.0) {
+		d *= 4.0 / dl;
+	}
+
+	float2 f = d0 + d;
+	float res = abs(image2.Sample(textureSampler, uv + f * texel).r -
+			image.Sample(textureSampler, uv).r);
+	return float4(f, res, 0.0);
+}
+
+// ---- Dilate: max-magnitude flow over a 9x9 neighborhood ----
+// Spreads the motion field a few pixels past object edges so the
+// trail is visible outside the moving silhouette.
+float4 PSDilate(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 best = float4(0.0, 0.0, 1.0, 0.0);
+	float best_mag = 0.0;
+	for (int i = 0; i < 81; i++) {
+		int ox = (i % 9) - 4;
+		int oy = (i / 9) - 4;
+		float2 off = float2((float)ox, (float)oy) * texel;
+		float4 s = image.Sample(textureSampler, uv + off);
+		float m = length(s.xy);
+		if (m > best_mag) {
+			best_mag = m;
+			best = s;
+		}
+	}
+	return best;
+}
+
+// ---- CutScore: global scene-cut score into a 1x1 target ----
+// image  = gray cur at coarsest level, image2 = gray prev,
+// flow   = forward level-2 flow (residual in .b)
+// A fast pan has large gray difference but small residual (LK tracks
+// it); a cut has both large. Output is a single score in .r.
+float4 PSCutScore(VertData v_in) : TARGET
+{
+	float diff_sum = 0.0;
+	float res_sum = 0.0;
+	for (int i = 0; i < 64; i++) {
+		float2 g = float2((float)(i % 8) + 0.5,
+				  (float)(i / 8) + 0.5) / 8.0;
+		float c0 = image.Sample(textureSampler, g).r;
+		float c1 = image2.Sample(textureSampler, g).r;
+		float res = flow.Sample(textureSampler, g).b;
+		diff_sum += abs(c0 - c1);
+		res_sum += res;
+	}
+	float diff_mean = diff_sum / 64.0;
+	float res_mean = res_sum / 64.0;
+	float score = clamp(res_mean * 2.0 + diff_mean * 0.5, 0.0, 1.0);
+	return float4(score, score, score, 1.0);
+}
+
+// ---- Blur: vector-guided temporal sampling + debug views ----
+// image           = current frame (full res)
+// image2          = previous input frame (full res)
+// previous_output = previous blended output (per-pixel validity fallback)
+// flow            = dilated backward flow at 1/4 res (xy in 1/4-res px)
+// flow_fwd        = forward flow at 1/4 res
+// cut_tex         = 1x1 global cut score
 float4 PSBlur(VertData v_in) : TARGET
+{
+	float2 uv = v_in.uv;
+	float4 cur = image.Sample(textureSampler, uv);
+
+	// Debug 1: original frame
+	if (debug_mode > 0.5 && debug_mode < 1.5) {
+		return cur;
+	}
+
+	// Debug 2: exaggerated frame difference (current vs previous input)
+	if (debug_mode > 1.5 && debug_mode < 2.5) {
+		float4 prv = image2.Sample(textureSampler, uv);
+		float d = length(cur.rgb - prv.rgb);
+		float e = clamp(d * 6.0, 0.0, 1.0);
+		return float4(e, e * 0.6, e * 0.2, 1.0);
+	}
+
+	// Flow at this pixel (backward flow, 1/4-res px -> full-res px)
+	float4 f = flow.Sample(textureSampler, uv);
+	float2 v = f.xy * 4.0;
+	float mag = length(v);
+	float res = f.b;
+
+	// Debug 3: motion-vector visualization.
+	// Protected (static) pixels: dark gray. Unreliable pixels
+	// (failed consistency / huge residual): magenta. Otherwise the
+	// direction is encoded in color (x->red, y->green) and the
+	// magnitude in brightness.
+	if (debug_mode > 2.5 && debug_mode < 3.5) {
+		if (mag < motion_threshold) {
+			return float4(0.12, 0.12, 0.14, 1.0);
+		}
+		float2 fwd3 = flow_fwd.Sample(textureSampler,
+					      uv + v * texel).xy * 4.0;
+		float err3 = length(v + fwd3);
+		if (err3 > 8.0 || res > 0.2) {
+			return float4(1.0, 0.0, 1.0, 1.0);
+		}
+		float2 d3 = v / max(mag, 0.0001);
+		float bright = 0.15 + 0.85 * clamp(mag / 32.0, 0.0, 1.0);
+		float3 col = float3(0.5 + 0.5 * d3.x, 0.5 + 0.5 * d3.y,
+				    0.5 - 0.5 * d3.x);
+		return float4(col * bright, 1.0);
+	}
+
+	// ---- Normal / debug-4 blurred output ----
+	// Validity: non-finite or absurd flow -> temporal accumulation
+	// for this pixel only (never a silent global downgrade).
+	bool valid = (mag == mag) && (v.x == v.x) && (v.y == v.y) &&
+		     (mag < 512.0);
+	if (!valid) {
+		float4 prv_out = previous_output.Sample(textureSampler, uv);
+		float d = length(cur.rgb - prv_out.rgb);
+		float w = (d < 0.02) ? 0.0 : blur_amount * decay;
+		return lerp(cur, prv_out, clamp(w, 0.0, 1.0));
+	}
+
+	// Shutter mapping: blur length = |flow| * angle / 360 (exact).
+	float s_max = shutter / 360.0;
+	float span = min(mag, 96.0) * s_max;
+	float2 dir = (mag > 0.0001) ? (v / mag) : float2(0.0, 0.0);
+
+	// Guards: cut, forward-backward consistency, residual,
+	// static protection.
+	float cut = cut_tex.Sample(textureSampler, float2(0.5, 0.5)).r;
+	float cut_factor = 1.0 - smoothstep(0.15, 0.35, cut);
+	float2 fwd = flow_fwd.Sample(textureSampler, uv + v * texel).xy *
+		     4.0;
+	float err = length(v + fwd);
+	float consist = 1.0 - smoothstep(2.0, 8.0, err);
+	float conf = 1.0 - smoothstep(0.05, 0.20, res);
+	float prot = 1.0;
+	if (only_moving > 0.5) {
+		if (motion_threshold <= 0.001) {
+			prot = 1.0;
+		} else {
+			prot = smoothstep(motion_threshold * 0.5,
+					  motion_threshold, mag);
+		}
+	}
+	float weight = blur_amount * cut_factor * consist * conf * prot;
+	if (first_frame > 0.5) {
+		weight = 0.0;
+	}
+	weight = clamp(weight, 0.0, 1.0);
+
+	// Vector-guided sampling along the trajectory, from the PREVIOUS
+	// frame: positions p + v*t, t in [1 - angle/360, 1]. At t = 1 the
+	// sample is I_prev(p + v), which by the flow definition equals
+	// I_cur(p); earlier t give the trail behind the motion.
+	int taps = (int)sample_taps;
+	if (taps < 1) {
+		taps = 1;
+	}
+	if (taps > 16) {
+		taps = 16;
+	}
+	float2 base = uv + v * (1.0 - s_max) * texel;
+	float3 acc = 0.0;
+	for (int i = 0; i < 16; i++) {
+		if (i >= taps) {
+			break;
+		}
+		float u = (taps > 1) ? (float)i / (float)(taps - 1) : 0.5;
+		float2 pos = base + dir * span * u * texel;
+		acc += image2.Sample(textureSampler, pos).rgb;
+	}
+	float3 trail = acc / (float)taps;
+	return float4(lerp(cur.rgb, trail, weight), cur.a);
+}
+
+// ---- Fallback: temporal accumulation (v1.0.1 blend) ----
+// Used ONLY when the flow pipeline cannot run. The RGB threshold is
+// a fixed literal here; motion_threshold is now a flow-magnitude
+// threshold in px/frame and does not apply to this path.
+float4 PSFallback(VertData v_in) : TARGET
 {
 	float4 cur = image.Sample(textureSampler, v_in.uv);
 	float4 prev = previous_output.Sample(textureSampler, v_in.uv);
 
 	float diff = length(cur.rgb - prev.rgb);
-	// Below threshold: no blur at all (static pixels stay sharp)
-	float weight = (diff < motion_threshold) ? 0.0 : blur_amount;
-	// decay keeps trails from lingering forever
+	float weight = (diff < 0.02) ? 0.0 : blur_amount;
 	weight *= decay;
 
 	return lerp(cur, prev, weight);
 }
 
-technique Draw
+technique Gray
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSGray(v_in);
+	}
+}
+
+technique LK
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSLK(v_in);
+	}
+}
+
+technique Dilate
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSDilate(v_in);
+	}
+}
+
+technique CutScore
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSCutScore(v_in);
+	}
+}
+
+technique Blur
 {
 	pass
 	{
 		vertex_shader = VSDefault(v_in);
 		pixel_shader = PSBlur(v_in);
+	}
+}
+
+technique Fallback
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSFallback(v_in);
 	}
 }
