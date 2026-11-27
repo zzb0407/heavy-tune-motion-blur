@@ -31,7 +31,6 @@
 
 #include <obs.h>
 #include <util/dstr.h>
-#include <util/vec2.h>
 
 #define SETTING_BLUR_AMOUNT "blur_amount"
 #define SETTING_SHUTTER "shutter_degrees"
@@ -70,15 +69,6 @@ static void set_float(gs_eparam_t *p, float v)
 {
 	if (p)
 		gs_effect_set_float(p, v);
-}
-
-static void set_vec2_param(gs_eparam_t *p, float x, float y)
-{
-	if (!p)
-		return;
-	struct vec2 v;
-	vec2_set(&v, x, y);
-	gs_effect_set_vec2(p, &v);
 }
 
 // Draw one fullscreen pass into a texrender. The sprite texture must
@@ -284,7 +274,8 @@ static void cache_effect_params(struct motion_blur_filter *f)
 	f->p_flow = find_param(fx, "flow", &missing);
 	f->p_flow_fwd = find_param(fx, "flow_fwd", &missing);
 	f->p_cut_tex = find_param(fx, "cut_tex", &missing);
-	f->p_texel = find_param(fx, "texel", &missing);
+	f->p_texel_x = find_param(fx, "texel_x", &missing);
+	f->p_texel_y = find_param(fx, "texel_y", &missing);
 	f->p_use_init = find_param(fx, "use_init", &missing);
 	f->p_blur = find_param(fx, "blur_amount", &missing);
 	f->p_shutter = find_param(fx, "shutter", &missing);
@@ -478,7 +469,8 @@ static bool lk_level(struct motion_blur_filter *f, int level,
 	set_tex(f->p_image, i0);
 	set_tex(f->p_image2, i1);
 	set_tex(f->p_flow, init_tex);
-	set_vec2_param(f->p_texel, 1.0f / (float)w, 1.0f / (float)h);
+	set_float(f->p_texel_x, 1.0f / (float)w);
+	set_float(f->p_texel_y, 1.0f / (float)h);
 	set_float(f->p_use_init, use_init ? 1.0f : 0.0f);
 	return draw_pass(out, w, h, f->effect, "LK", i0);
 }
@@ -522,7 +514,8 @@ static bool run_flow(struct motion_blur_filter *f)
 	uint32_t w0 = f->pyr_w[0];
 	uint32_t h0 = f->pyr_h[0];
 	set_tex(f->p_image, fl0);
-	set_vec2_param(f->p_texel, 1.0f / (float)w0, 1.0f / (float)h0);
+	set_float(f->p_texel_x, 1.0f / (float)w0);
+	set_float(f->p_texel_y, 1.0f / (float)h0);
 	if (!draw_pass(f->flow_dil, w0, h0, f->effect, "Dilate", fl0))
 		return false;
 
@@ -563,8 +556,8 @@ static bool run_blur(struct motion_blur_filter *f, gs_texture_t *cur_tex,
 	set_tex(f->p_flow, flow_dil);
 	set_tex(f->p_flow_fwd, flow_fwd);
 	set_tex(f->p_cut_tex, cut);
-	set_vec2_param(f->p_texel, 1.0f / (float)width,
-		       1.0f / (float)height);
+	set_float(f->p_texel_x, 1.0f / (float)width);
+	set_float(f->p_texel_y, 1.0f / (float)height);
 	set_float(f->p_blur, (float)f->blur_amount);
 	set_float(f->p_shutter, (float)f->shutter_degrees);
 	set_float(f->p_threshold, (float)f->motion_threshold);

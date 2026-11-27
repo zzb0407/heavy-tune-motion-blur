@@ -25,7 +25,8 @@ uniform texture2d previous_output;
 uniform texture2d flow;
 uniform texture2d flow_fwd;
 uniform texture2d cut_tex;
-uniform float2 texel;
+uniform float texel_x;
+uniform float texel_y;
 uniform float use_init;
 uniform float blur_amount;
 uniform float shutter;
@@ -70,6 +71,7 @@ float4 PSGray(VertData v_in) : TARGET
 // Output: (flow.x, flow.y) in THIS level's pixels, residual in .b
 float4 PSLK(VertData v_in) : TARGET
 {
+	float2 texel = float2(texel_x, texel_y);
 	float2 uv = v_in.uv;
 	float2 d0 = 0.0;
 	if (use_init > 0.5) {
@@ -139,6 +141,7 @@ float4 PSLK(VertData v_in) : TARGET
 // trail is visible outside the moving silhouette.
 float4 PSDilate(VertData v_in) : TARGET
 {
+	float2 texel = float2(texel_x, texel_y);
 	float2 uv = v_in.uv;
 	float4 best = float4(0.0, 0.0, 1.0, 0.0);
 	float best_mag = 0.0;
@@ -189,6 +192,7 @@ float4 PSCutScore(VertData v_in) : TARGET
 // cut_tex         = 1x1 global cut score
 float4 PSBlur(VertData v_in) : TARGET
 {
+	float2 texel = float2(texel_x, texel_y);
 	float2 uv = v_in.uv;
 	float4 cur = image.Sample(textureSampler, uv);
 

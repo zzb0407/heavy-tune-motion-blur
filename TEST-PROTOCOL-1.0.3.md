@@ -1,4 +1,4 @@
-# HEAVY TUNE Motion Blur v1.0.2 — Test Protocol (run on the user's PC)
+# HEAVY TUNE Motion Blur v1.0.3 — Test Protocol (run on the user's PC)
 
 This document is for the user to run on their own PC (OBS Studio 33.0.3,
 1080p60, RTX 4070 Ti). No part of this protocol was run on the build VM —
@@ -6,13 +6,13 @@ there is no OBS there. Every result below is **to be measured**, not claimed.
 
 ## 0. Setup
 
-1. Close OBS. Replace the plugin folder with the v1.0.2 DLL zip contents
+1. Close OBS. Replace the plugin folder with the v1.0.3 DLL zip contents
    (do NOT delete your existing plugin backup; install into a copy or keep
    the old folder aside).
 2. Open OBS, add the filter **实时动态模糊** to a 1080p60 gameplay source.
 3. Open the OBS log (`%APPDATA%\obs-studio\logs\`) after starting OBS and
    confirm these lines exist:
-   - `[heavy-tune-motion-blur] loaded v1.0.2`
+   - `[heavy-tune-motion-blur] loaded v1.0.3`
    - `[heavy-tune-motion-blur] effect loaded: motion-blur.effect`
    - `[heavy-tune-motion-blur] created: flow pipeline available ...`
    - There must be NO `effect parameter missing` warning and NO
@@ -129,7 +129,7 @@ there is no OBS there. Every result below is **to be measured**, not claimed.
 ## 10. What to send back
 
 - Which of §1–§9 passed / failed, with screenshots of the debug views.
-- The OBS log lines: `loaded v1.0.2`, `flow pipeline available`,
+- The OBS log lines: `loaded v1.0.3`, `flow pipeline available`,
   `GPU timing ...` lines, any `scene cut detected` lines, and any
   `WARNING`/`ERROR` lines from `[heavy-tune-motion-blur]`.
 - OBS Stats numbers (rendering lag / encoding lag) and GPU memory delta.

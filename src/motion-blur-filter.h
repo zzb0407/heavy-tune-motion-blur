@@ -46,7 +46,8 @@ struct motion_blur_filter {
 	gs_eparam_t *p_flow;
 	gs_eparam_t *p_flow_fwd;
 	gs_eparam_t *p_cut_tex;
-	gs_eparam_t *p_texel;
+	gs_eparam_t *p_texel_x;
+	gs_eparam_t *p_texel_y;
 	gs_eparam_t *p_use_init;
 	gs_eparam_t *p_blur;
 	gs_eparam_t *p_shutter;
