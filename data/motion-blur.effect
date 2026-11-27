@@ -1,0 +1,53 @@
+// motion-blur.effect — OBS effect format (HLSL / GLSL)
+// Temporal accumulation motion blur.
+//   output = lerp(current, previous, blur_amount)
+// Pixels whose change is below motion_threshold are kept sharp,
+// so static UI / text does not ghost.
+
+uniform texture2d image;
+uniform texture2d previous_output;
+uniform float blur_amount;
+uniform float motion_threshold;
+uniform float decay;
+
+sampler_state textureSampler {
+	Filter = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v_in)
+{
+	VertData vert_out;
+	vert_out.pos = mul(float4(v_in.pos.xyz, 1.0), ViewProj);
+	vert_out.uv = v_in.uv;
+	return vert_out;
+}
+
+float4 PSBlur(VertData v_in) : TARGET
+{
+	float4 cur = image.Sample(textureSampler, v_in.uv);
+	float4 prev = previous_output.Sample(textureSampler, v_in.uv);
+
+	float diff = length(cur.rgb - prev.rgb);
+	// Below threshold: no blur at all (static pixels stay sharp)
+	float weight = (diff < motion_threshold) ? 0.0 : blur_amount;
+	// decay keeps trails from lingering forever
+	weight *= decay;
+
+	return lerp(cur, prev, weight);
+}
+
+technique Draw
+{
+	pass
+	{
+		vertex_shader = VSDefault(v_in);
+		pixel_shader = PSBlur(v_in);
+	}
+}
