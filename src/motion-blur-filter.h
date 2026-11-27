@@ -9,8 +9,9 @@ extern "C" {
 
 struct motion_blur_filter {
 	obs_source_t *source;
-	gs_texrender_t *texrender_prev; // previous output, ping-pong target
-	gs_texrender_t *texrender_cur;  // current frame target
+	gs_texrender_t *texrender_prev; // previous blended output (read-only this frame)
+	gs_texrender_t *texrender_cur;  // current input frame
+	gs_texrender_t *texrender_out;  // this frame's blended output (write-only this frame)
 	gs_effect_t *effect;
 
 	// Parameters (from OBS properties)

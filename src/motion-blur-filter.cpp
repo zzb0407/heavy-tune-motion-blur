@@ -40,6 +40,8 @@ static void filter_destroy(void *data)
 		gs_texrender_destroy(f->texrender_prev);
 	if (f->texrender_cur)
 		gs_texrender_destroy(f->texrender_cur);
+	if (f->texrender_out)
+		gs_texrender_destroy(f->texrender_out);
 	obs_leave_graphics();
 	bfree(f);
 }
@@ -74,6 +76,7 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 	obs_enter_graphics();
 	f->texrender_prev = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 	f->texrender_cur = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+	f->texrender_out = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 
 	char *effect_path = obs_module_file("motion-blur.effect");
 	if (effect_path) {
@@ -140,7 +143,12 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		f->first_frame = true;
 	}
 
-	// 1. Render the source into texrender_cur
+	// 1. Render the source into texrender_cur.
+	// NOTE: obs_source_process_filter_begin has already rendered the
+	// target into OBS's internal filter texrender; we capture it a
+	// second time into texrender_cur because the blend pass needs the
+	// input frame as a texture. That is one redundant pass, kept for
+	// now — correctness first, optimize later.
 	if (!obs_source_process_filter_begin(f->source, GS_RGBA,
 					     OBS_ALLOW_DIRECT_RENDERING))
 		return;
@@ -152,28 +160,37 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		obs_source_video_render(target);
 		gs_texrender_end(f->texrender_cur);
 	}
-	obs_source_process_filter_end(f->source, f->effect ? f->effect : effect,
-				      width, height);
 
-	// 2. Blend current + previous output with the custom effect.
-	// If the effect failed to load, fall back to direct rendering
-	// (no blur, but the source still shows).
-	if (!f->effect) {
-		obs_source_skip_video_filter(f->source);
+	// 2. Finalize the filter exactly as OBS documents it: end() draws
+	// the filter's internal texrender (the raw input frame) with the
+	// default effect passed into video_render. The custom blur effect
+	// must NEVER be passed to end() before its parameters are set —
+	// the old code did that, so the first pass ran with stale params.
+	// The raw frame drawn here is fully covered by the opaque blended
+	// output drawn in step 3, so it is only one wasted pass, not a
+	// visible artifact. If the blur effect failed to load, the raw
+	// frame drawn here is already the correct fallback output.
+	obs_source_process_filter_end(f->source, effect, width, height);
+
+	if (!f->effect)
 		return;
-	}
 
+	// 3. Blend current + previous output with the custom effect.
 	gs_texture_t *cur_tex = gs_texrender_get_texture(f->texrender_cur);
 	gs_texture_t *prev_tex =
 		f->first_frame ? cur_tex
 			       : gs_texrender_get_texture(f->texrender_prev);
 	f->first_frame = false;
 
-	// Swap: the blended result becomes "previous" for next frame.
-	// We do this by rendering the blend into texrender_prev, then
-	// drawing texrender_prev to screen.
-	gs_texrender_reset(f->texrender_prev);
-	if (gs_texrender_begin(f->texrender_prev, width, height)) {
+	// STAGE 0 FIX (use-after-free): render the blend into
+	// texrender_out, NEVER into texrender_prev. prev_tex points into
+	// texrender_prev, and gs_texrender_reset() destroys the texture
+	// it points to — the old code reset texrender_prev and then
+	// sampled the destroyed texture, and also read and wrote the same
+	// texrender in one pass. cur / prev / out are three independent
+	// buffers; no pass reads and writes the same one.
+	gs_texrender_reset(f->texrender_out);
+	if (gs_texrender_begin(f->texrender_out, width, height)) {
 		gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f,
 			 100.0f);
 		gs_effect_t *fx = f->effect;
@@ -204,15 +221,23 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		while (gs_effect_loop(fx, "Draw")) {
 			gs_draw_sprite(cur_tex, 0, width, height);
 		}
-		gs_texrender_end(f->texrender_prev);
+		gs_texrender_end(f->texrender_out);
 	}
 
 	// Draw the blended texture to screen
-	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_prev);
+	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_out);
 	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 	while (gs_effect_loop(def, "Draw")) {
 		gs_draw_sprite(out_tex, 0, width, height);
 	}
+
+	// Ping-pong: this frame's blended output becomes next frame's
+	// "previous". The old texrender_out (now holding the stale
+	// previous-previous output) is reset before writing next frame,
+	// so no pass ever samples a texture being written.
+	gs_texrender_t *tmp = f->texrender_prev;
+	f->texrender_prev = f->texrender_out;
+	f->texrender_out = tmp;
 }
 
 void motion_blur_filter_register(void)
