@@ -132,7 +132,7 @@ jobs:
             ${{ github.workspace }}/*.tar.xz
 
   smoke-test:
-    # v1.0.7: headless OBS smoke test (the user demanded the build be
+    # v1.0.8: headless OBS smoke test (the user demanded the build be
     # TESTED BY US before delivery). Runs even when the Ubuntu package
     # step fails — see the always() condition below; the Windows
     # artifact is what it needs, and a missing artifact fails the job
@@ -285,11 +285,11 @@ jobs:
           } else {
             $log = Get-Content -Path $logFile.FullName -Raw -ErrorAction SilentlyContinue
             Copy-Item -Path $logFile.FullName -Destination smoke/obs-log.txt -Force
-            $mustHave = @('loaded v1.0.7', 'effect loaded: motion-blur.effect', 'flow pipeline initialized', 'flow first completed a frame')
+            $mustHave = @('loaded v1.0.8', 'effect loaded: motion-blur.effect', 'flow pipeline initialized', 'flow pipeline completed a frame', 'output content verified non-black')
             foreach ($line in $mustHave) {
               if ($log -notmatch [regex]::Escape($line)) { $verdict = 'FAIL'; $notes += "OBS log is MISSING: $line" }
             }
-            $mustNotHave = @('X3004', 'undeclared identifier', 'gs_effect_loop: Technique', 'effect parameter missing', 'flow pipeline DISABLED', 'render pass failed', 'texrender_cur begin failed', "draw_pass: technique")
+            $mustNotHave = @('X3004', 'undeclared identifier', 'gs_effect_loop: Technique', 'effect parameter missing', 'flow pipeline DISABLED', 'render pass failed', 'texrender_cur begin failed', "draw_pass: technique", 'processed output verified BLACK', "draw_raw_once: default effect", 'output previously verified black')
             foreach ($line in $mustNotHave) {
               if ($log -match [regex]::Escape($line)) { $verdict = 'FAIL'; $notes += "OBS log contains forbidden line: $line" }
             }
@@ -322,7 +322,7 @@ jobs:
             if ($bd) { $notes += "blackdetect: $($bd -join ' | ')" } else { $notes += 'blackdetect: no black segments >= 1 s.' }
           }
 
-          $result = @("HEAVY TUNE Motion Blur v1.0.7 — headless OBS smoke test", "Verdict: $verdict", '') + $notes
+          $result = @("HEAVY TUNE Motion Blur v1.0.8 — headless OBS smoke test", "Verdict: $verdict", '') + $notes
           $result | Set-Content -Path smoke/smoke-result.txt -Encoding utf8
           $result | ForEach-Object { Write-Host $_ }
           "## Headless OBS smoke test — $verdict" >> $env:GITHUB_STEP_SUMMARY
@@ -333,6 +333,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-test-1.0.7-${{ github.sha }}
+          name: smoke-test-1.0.8-${{ github.sha }}
           path: smoke/
           if-no-files-found: warn

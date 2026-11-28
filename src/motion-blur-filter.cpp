@@ -1,4 +1,30 @@
 // heavy-tune-motion-blur — Real-time Motion Blur filter for OBS Studio
+// v1.0.8: black-screen fix for the v1.0.7 real-machine §0 failure.
+//   The v1.0.7 user test proved (OBS 33.0.3, RTX 4070 Ti, MP4 media
+//   source, 2560x1440) that the filter can load, compile all six
+//   techniques, log "flow pipeline initialized" AND "flow first
+//   completed a frame", grow the rendered counter to 19799 — and
+//   still show a pure black screen, with the Blur GPU timer reading
+//   P50 0.00 ms. Every "pass executed" check passed while zero
+//   picture reached the screen. Root cause could NOT be pinned by
+//   static analysis: the libobs 33.0.3 source (obs-source.c,
+//   texture-render.c, effect.c, d3d11-subsystem.cpp) proves the
+//   render-target / projection / ViewProj / async-capture state
+//   machine is sound, so the failure is a runtime one — either the
+//   capture holds a black frame, or the Blur pass rasterizes nothing,
+//   or the final draw writes nothing. v1.0.8 therefore stops
+//   trusting "executed" and verifies CONTENT:
+//   * throttled stage-surface readbacks sample the capture AND the
+//     final output (8x8 grid, max/mean luma) and log the result;
+//   * a proven-black processed output latches raw-frame delivery via
+//     obs_source_process_filter_end() (OBS's own guaranteed delivery
+//     of the raw frame) until a re-verify frame proves non-black;
+//   * draw_raw_once() now reports whether the default-effect loop
+//     actually drew, and every failure path falls back to end()
+//     instead of a draw that can silently do nothing;
+//   * "flow first completed a frame" is reworded: it only means the
+//     stages executed. The runtime proof is now the separate
+//     "output content verified non-black" log line.
 // v1.0.7: CI-only change (the smoke-test job now runs even when the
 // Ubuntu package step fails); no C++ changes since v1.0.6.
 // v1.0.6: the 8 independent-review items + the black-screen audit.
@@ -29,10 +55,11 @@
 //   * Null-effect render path is now explicit: when the custom effect
 //     failed to load the filter draws the captured raw frame itself
 //     with the default effect and logs "effect unavailable — showing
-//     raw frame". (v1.0.6 supersedes the v1.0.4 wording "end() is
-//     always called": end() is now only the last-resort raw draw when
-//     no frame was captured at all — see the exactly-one-draw rule in
-//     filter_video_render.)
+//     raw frame". (v1.0.6 superseded the v1.0.4 wording "end() is
+//     always called"; v1.0.8 restores end() as the guaranteed raw
+//     delivery on three paths — null-effect passthrough, latched
+//     black-output fallback, render-failure safety net — see the
+//     exactly-one-draw rule in filter_video_render.)
 //   * The gray pyramid is built only on the flow path, so a pyramid
 //     failure can never block the temporal fallback.
 //
@@ -59,10 +86,9 @@
 // Stage 0 fixes (kept): the output renders into a separate
 // texrender_out, never into a texrender being sampled. The v1.0.4 rule
 // "end() is called with the default effect passed into video_render,
-// never with the unset-param blur effect" still holds for the one
-// remaining end() call (the last-resort raw draw); v1.0.6 adds the
-// exactly-one-draw rule — end() is NOT called on any path that draws
-// processed output.
+// never with the unset-param blur effect" still holds for every end()
+// call (v1.0.8 has three: null-effect passthrough, latched black-output
+// fallback, render-failure safety net).
 
 #include "motion-blur-filter.h"
 
@@ -154,13 +180,29 @@ static bool draw_pass(gs_texrender_t *target, uint32_t w, uint32_t h,
 
 // Draw a texture to the screen exactly once with the default effect
 // (the single-draw passthrough / safety net, v1.0.6 item 2).
-static void draw_raw_once(gs_texture_t *tex, uint32_t width,
+// Returns true ONLY if the effect loop actually ran at least once.
+// v1.0.8: the old void version could fail SILENTLY — gs_effect_loop
+// returns false immediately (and only logs a warning) when another
+// effect is already active, so a zero-pass loop drew nothing and the
+// caller believed a frame had been presented. That silent failure is
+// a candidate mechanism for the v1.0.7 black screen.
+static bool draw_raw_once(gs_texture_t *tex, uint32_t width,
 			  uint32_t height)
 {
+	if (!tex)
+		return false;
 	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	bool ran = false;
 	while (gs_effect_loop(def, "Draw")) {
 		gs_draw_sprite(tex, 0, width, height);
+		ran = true;
 	}
+	if (!ran) {
+		blog(LOG_ERROR,
+		     LOG_TAG
+		     " draw_raw_once: default effect 'Draw' executed zero passes (effect already active?) — nothing was drawn to the screen");
+	}
+	return ran;
 }
 
 // Small insertion sort for percentile computation (n <= 120).
@@ -291,6 +333,10 @@ static void filter_destroy(void *data)
 		gs_texrender_destroy(f->cut_tex);
 	if (f->cut_stage)
 		gs_stagesurface_destroy(f->cut_stage);
+	if (f->out_stage)
+		gs_stagesurface_destroy(f->out_stage);
+	if (f->cur_stage)
+		gs_stagesurface_destroy(f->cur_stage);
 	if (f->timer_flow)
 		gs_timer_destroy(f->timer_flow);
 	if (f->timer_blur)
@@ -682,8 +728,11 @@ static bool run_blur(struct motion_blur_filter *f, gs_texture_t *cur_tex,
 	// Single draw (v1.0.6, item 2): this is the ONLY screen draw on
 	// the flow path — obs_source_process_filter_end() is deliberately
 	// NOT called (see filter_video_render).
-	draw_raw_once(out_tex, width, height);
-	return true;
+	// v1.0.8: the draw reports whether it actually drew. A zero-pass
+	// loop used to return "success" while drawing nothing; now the
+	// caller (safety net) falls back to end() instead.
+	f->diag_draw_ok = draw_raw_once(out_tex, width, height);
+	return f->diag_draw_ok;
 }
 
 // Temporal-accumulation fallback (the v1.0.1 blend). Used ONLY when
@@ -714,8 +763,9 @@ static bool run_fallback(struct motion_blur_filter *f,
 	// Single draw (v1.0.6, item 2): this is the ONLY screen draw on
 	// the fallback path — obs_source_process_filter_end() is
 	// deliberately NOT called (see filter_video_render).
-	draw_raw_once(out_tex, width, height);
-	return true;
+	// v1.0.8: see run_blur — the draw reports whether it drew.
+	f->diag_draw_ok = draw_raw_once(out_tex, width, height);
+	return f->diag_draw_ok;
 }
 
 // Read back the PREVIOUS frame's staged cut score (async, one frame
@@ -749,6 +799,170 @@ static void handle_cut_readback(struct motion_blur_filter *f)
 	}
 }
 
+// ---- v1.0.8: ground-truth content verification ----
+// The v1.0.7 failure proved that "a pass executed" (draw_pass ran),
+// "the flow completed a frame" and "rendered count grew" can ALL be
+// true while the screen is black. The only ground truth is the
+// pixels. These helpers stage the capture and the final output into
+// CPU-readable surfaces (throttled: first 5 frames + every 600th)
+// and sample an 8x8 grid for max/mean luma. A max luma below 0.01
+// means the texture is black. The readback is async (one frame of
+// latency, mirroring handle_cut_readback): the stage happens at the
+// end of frame N, the map at the start of frame N+1.
+
+// Sample an 8x8 grid of a staged surface. Returns false when the
+// surface cannot be mapped (no data — not proof of black).
+static bool sample_stage_luma(gs_stagesurf_t *stage, uint32_t w,
+			      uint32_t h, float *max_luma, float *mean_luma)
+{
+	if (!stage || !w || !h)
+		return false;
+	uint8_t *data = NULL;
+	uint32_t linesize = 0;
+	if (!gs_stagesurface_map(stage, &data, &linesize) || !data)
+		return false;
+	double sum = 0.0;
+	double maxv = 0.0;
+	int n = 0;
+	for (int gy = 0; gy < 8; gy++) {
+		uint32_t y = (uint32_t)((gy + 0.5) * (double)h / 8.0);
+		if (y >= h)
+			y = h - 1;
+		for (int gx = 0; gx < 8; gx++) {
+			uint32_t x = (uint32_t)((gx + 0.5) * (double)w / 8.0);
+			if (x >= w)
+				x = w - 1;
+			uint8_t *px = data + (size_t)y * linesize +
+				      (size_t)x * 4;
+			double luma = ((double)px[0] + (double)px[1] +
+				       (double)px[2]) / (3.0 * 255.0);
+			if (luma > maxv)
+				maxv = luma;
+			sum += luma;
+			n++;
+		}
+	}
+	gs_stagesurface_unmap(stage);
+	if (n <= 0)
+		return false;
+	*max_luma = (float)maxv;
+	*mean_luma = (float)(sum / (double)n);
+	return true;
+}
+
+// (Re)create the content-check staging surfaces for the current size.
+// A missing surface only disables pixel verification (logged once);
+// it never disables the flow pipeline.
+static void ensure_content_stages(struct motion_blur_filter *f)
+{
+	if (f->out_stage && f->cur_stage && f->stage_w == f->width &&
+	    f->stage_h == f->height)
+		return;
+	if (f->out_stage) {
+		gs_stagesurface_destroy(f->out_stage);
+		f->out_stage = NULL;
+	}
+	if (f->cur_stage) {
+		gs_stagesurface_destroy(f->cur_stage);
+		f->cur_stage = NULL;
+	}
+	f->out_staged = false;
+	f->cur_staged = false;
+	f->stage_w = f->width;
+	f->stage_h = f->height;
+	if (!f->width || !f->height)
+		return;
+	f->out_stage =
+		gs_stagesurface_create(f->width, f->height, GS_RGBA);
+	f->cur_stage =
+		gs_stagesurface_create(f->width, f->height, GS_RGBA);
+	bool ok = f->out_stage && f->cur_stage;
+	f->content_check_available = ok;
+	if (!ok && !f->content_check_warn_logged) {
+		f->content_check_warn_logged = true;
+		blog(LOG_WARNING,
+		     LOG_TAG
+		     " content-check staging surfaces failed to create — pixel verification unavailable (a black output will NOT be detected)");
+	}
+}
+
+// Read back the previously staged capture/output and update the
+// black latches. Called at the start of filter_video_render. Only a
+// PROVEN-black result latches the fallback; a failed map (no data)
+// latches nothing.
+static void handle_content_readback(struct motion_blur_filter *f)
+{
+	if (!f->content_check_available)
+		return;
+	if (f->out_staged && f->out_stage) {
+		float max_luma = 0.0f, mean_luma = 0.0f;
+		f->out_staged = false;
+		if (sample_stage_luma(f->out_stage, f->stage_w, f->stage_h,
+				      &max_luma, &mean_luma)) {
+			f->last_out_max_luma = max_luma;
+			f->last_out_mean_luma = mean_luma;
+			bool black = max_luma < 0.01f;
+			bool was_latched = f->output_black_latched;
+			f->output_black_latched = black;
+			if (!black) {
+				f->output_verified = true;
+				if (!f->output_verified_logged) {
+					blog(LOG_INFO,
+					     LOG_TAG
+					     " output content verified non-black (max luma %.2f, mean %.2f) — runtime proof the pipeline produces picture",
+					     (double)max_luma,
+					     (double)mean_luma);
+					f->output_verified_logged = true;
+				}
+			}
+			if (black && !was_latched) {
+				blog(LOG_ERROR,
+				     LOG_TAG
+				     " processed output verified BLACK (max luma %.2f, mean %.2f) — delivering the raw frame until re-verified",
+				     (double)max_luma,
+				     (double)mean_luma);
+			} else if (!black && was_latched) {
+				blog(LOG_INFO,
+				     LOG_TAG
+				     " processed output is non-black again (max luma %.2f) — resuming the processed path",
+				     (double)max_luma);
+				f->raw_latch_logged = false;
+			}
+			blog(LOG_INFO,
+			     LOG_TAG
+			     " content check frame %llu: output max luma %.2f mean %.2f (%s)",
+			     (unsigned long long)f->frame_counter,
+			     (double)max_luma, (double)mean_luma,
+			     black ? "BLACK" : "non-black");
+		}
+	}
+	if (f->cur_staged && f->cur_stage) {
+		float max_luma = 0.0f, mean_luma = 0.0f;
+		f->cur_staged = false;
+		if (sample_stage_luma(f->cur_stage, f->stage_w, f->stage_h,
+				      &max_luma, &mean_luma)) {
+			f->last_cur_max_luma = max_luma;
+			f->last_cur_mean_luma = mean_luma;
+			bool black = max_luma < 0.01f;
+			f->capture_black_latched = black;
+			if (!black && !f->capture_verified_logged) {
+				blog(LOG_INFO,
+				     LOG_TAG
+				     " capture content verified non-black (max luma %.2f, mean %.2f) — the input frame reaches the filter",
+				     (double)max_luma,
+				     (double)mean_luma);
+				f->capture_verified_logged = true;
+			}
+			blog(LOG_INFO,
+			     LOG_TAG
+			     " content check frame %llu: capture max luma %.2f mean %.2f (%s)",
+			     (unsigned long long)f->frame_counter,
+			     (double)max_luma, (double)mean_luma,
+			     black ? "BLACK" : "non-black");
+		}
+	}
+}
+
 static void filter_video_render(void *data, gs_effect_t *effect)
 {
 	struct motion_blur_filter *f =
@@ -767,6 +981,12 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	// Collect the previous frame's GPU timing samples (async).
 	collect_timing(f);
 
+	// v1.0.8: read back the previously staged capture/output
+	// (content check). This updates the black latches BEFORE this
+	// frame is rendered, so a proven-black output is never presented
+	// again on the next frame.
+	handle_content_readback(f);
+
 	if (width != f->width || height != f->height) {
 		f->width = width;
 		f->height = height;
@@ -777,6 +997,13 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		f->pyr_w[2] = (width + 15) / 16;
 		f->pyr_h[2] = (height + 15) / 16;
 		f->first_frame = true;
+		// v1.0.8: a new size means new content — clear the
+		// black latches and re-verify from scratch at this size.
+		f->output_black_latched = false;
+		f->capture_black_latched = false;
+		f->output_verified_logged = false;
+		f->capture_verified_logged = false;
+		f->raw_latch_logged = false;
 		blog(LOG_INFO,
 		     LOG_TAG
 		     " source size %ux%u, flow pyramid %ux%u / %ux%u / %ux%u",
@@ -845,8 +1072,15 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	// called on any path that draws processed output. Skipping end()
 	// leaves no dangling state: begin() already ended its internal
 	// texrender, and filter_bypass_active is reset by the next
-	// begin(). end() survives only as the last-resort raw draw in
-	// step 3, when we hold no frame texture of our own at all.
+	// begin().
+	//
+	// v1.0.8: end() is called on exactly three paths, each the ONLY
+	// draw for its frame — (a) the null-effect / no-capture
+	// passthrough in step 3, (b) the latched black-output fallback
+	// (a previous content check proved the processed output black),
+	// (c) the safety net when the processed path failed. On the
+	// success path the single draw is run_blur/run_fallback's
+	// draw_raw_once(). No frame ever draws twice.
 	//
 	// 3. Null-effect passthrough (v1.0.4, kept). When the custom
 	// effect failed to load (or the capture above failed) we draw
@@ -862,11 +1096,46 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 			f->effect_unavailable_logged = true;
 		}
 		if (cur_tex) {
-			draw_raw_once(cur_tex, width, height);
+			// v1.0.8: if the default-effect draw silently
+			// draws nothing, end() is the fallback — it is
+			// OBS's own delivery of the raw frame.
+			if (!draw_raw_once(cur_tex, width, height))
+				obs_source_process_filter_end(
+					f->source, effect, width, height);
 		} else {
 			obs_source_process_filter_end(f->source, effect,
 						      width, height);
 		}
+		return;
+	}
+
+	// v1.0.8: latched black-output fallback. A previous content
+	// check PROVED the processed output is black; presenting it
+	// again would black-screen the user, so the raw frame is
+	// delivered via OBS's own end() instead. Every 600th frame the
+	// processed path runs anyway (reverify), so a recovered pipeline
+	// resumes automatically on the next content check. This is the
+	// fix for the v1.0.7 §0 failure: the picture stays visible even
+	// when the processed path produces black.
+	bool reverify = (f->frame_counter % TIMING_LOG_EVERY == 0);
+	bool deliver_raw = f->output_black_latched && !reverify;
+	if (deliver_raw) {
+		if (!f->raw_latch_logged ||
+		    f->frame_counter % TIMING_LOG_EVERY == 1) {
+			blog(LOG_WARNING,
+			     LOG_TAG
+			     " processed output previously verified black — delivering the raw frame via end() (re-verify runs every %d frames)",
+			     TIMING_LOG_EVERY);
+			f->raw_latch_logged = true;
+		}
+		f->first_frame = true;
+		obs_source_process_filter_end(f->source, effect, width,
+					      height);
+		// NOTE: frames_rendered is NOT incremented here (same as
+		// the safety net): it counts frames the PROCESSED path
+		// completed. A growing gap between frame and rendered,
+		// together with the "delivering the raw frame" warnings,
+		// shows how many frames fell back to raw delivery.
 		return;
 	}
 
@@ -888,11 +1157,18 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	// the first_frame uniform.
 	//
 	// v1.0.6: NO early returns after this point. Every failure falls
-	// through to the safety net below, which draws the captured raw
-	// frame once — a failed render step can never leave the screen
+	// through to the safety net below, which delivers the raw frame
+	// via end() — a failed render step can never leave the screen
 	// empty (the old code returned after end(), which was the only
 	// thing keeping the raw frame on screen).
+	// v1.0.8: the per-stage flags below feed the throttled
+	// diagnostics log; they are reset every processed frame.
 	bool ok = false;
+	f->diag_pyramid_ok = false;
+	f->diag_flow_ok = false;
+	f->diag_blur_ok = false;
+	f->diag_fallback_ok = false;
+	f->diag_draw_ok = false;
 	if (use_flow) {
 		bool pyramid_ok = true;
 		if (!build_gray_pyramid(f, cur_tex, f->gray_cur)) {
@@ -905,46 +1181,106 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 			     " previous-frame gray pyramid build failed");
 			pyramid_ok = false;
 		}
+		f->diag_pyramid_ok = pyramid_ok;
 		if (pyramid_ok) {
 			if (f->timer_flow)
 				gs_timer_begin(f->timer_flow);
 			ok = run_flow(f);
 			if (f->timer_flow)
 				gs_timer_end(f->timer_flow);
+			f->diag_flow_ok = ok;
 			if (ok) {
 				if (f->timer_blur)
 					gs_timer_begin(f->timer_blur);
 				ok = run_blur(f, cur_tex, width, height);
 				if (f->timer_blur)
 					gs_timer_end(f->timer_blur);
+				f->diag_blur_ok = ok;
 			}
 			if (ok) {
 				handle_cut_readback(f);
-				// v1.0.6: one-time RUNTIME proof that the
-				// flow path actually completed a frame.
-				// The init-time "flow pipeline initialized"
-				// line cannot prove LK works.
+				// v1.0.8: reworded — this only means the
+				// stages EXECUTED. In v1.0.7 this line
+				// fired while the screen was black, so it
+				// must not be read as proof of picture. The
+				// runtime proof is the separate "output
+				// content verified non-black" log line from
+				// the content check.
 				if (!f->flow_first_logged) {
 					blog(LOG_INFO,
 					     LOG_TAG
-					     " flow first completed a frame (runtime proof the LK pipeline runs; the init-time 'flow pipeline initialized' line alone is not proof)");
+					     " flow pipeline completed a frame (stages executed only — this does NOT prove picture; the content check must still verify non-black output)");
 					f->flow_first_logged = true;
 				}
 			}
 		}
 	} else {
 		ok = run_fallback(f, cur_tex, width, height);
+		f->diag_fallback_ok = ok;
 	}
 	if (!ok) {
 		blog(LOG_ERROR,
-		     LOG_TAG " render pass failed (%s path), showing raw frame",
+		     LOG_TAG " render pass failed (%s path), showing raw frame via end()",
 		     use_flow ? "flow" : "fallback");
 		f->first_frame = true;
-		// Safety net: the raw frame stays on screen. end() was
-		// deliberately not called above, so this is the single
-		// draw for this frame.
-		draw_raw_once(cur_tex, width, height);
+		// Safety net: the raw frame stays on screen. end() is
+		// OBS's own guaranteed delivery of the raw frame (the
+		// internal filter texrender begin() filled). v1.0.6 drew
+		// the captured frame with draw_raw_once() here, but that
+		// draw can silently do nothing (zero-pass default-effect
+		// loop) — end() cannot. This is the single draw for this
+		// frame: the processed path drew nothing (ok == false).
+		obs_source_process_filter_end(f->source, effect, width,
+					      height);
 		return;
+	}
+
+	// v1.0.8: stage the capture + final output for the content
+	// check (throttled: first 5 frames + every 600th). The readback
+	// runs at the start of the next frame (handle_content_readback)
+	// and latches raw delivery if the output is proven black. This
+	// must happen BEFORE the history swap below — after the swap,
+	// texrender_out points at the previous frame's buffer.
+	bool want_check = f->frame_counter <= 5 ||
+			  f->frame_counter % TIMING_LOG_EVERY == 0;
+	if (want_check) {
+		ensure_content_stages(f);
+		if (f->content_check_available) {
+			gs_texture_t *out_tex =
+				gs_texrender_get_texture(f->texrender_out);
+			if (out_tex && f->out_stage) {
+				gs_stage_texture(f->out_stage, out_tex);
+				f->out_staged = true;
+			}
+			if (cur_tex && f->cur_stage) {
+				gs_stage_texture(f->cur_stage, cur_tex);
+				f->cur_staged = true;
+			}
+		}
+		// Per-stage diagnostics for this frame (throttled with the
+		// content check): which stages executed, whether each
+		// texture exists and its size, and the last content-check
+		// luma values. A "draw=FAIL" or "output NULL" here is the
+		// first place a black screen shows up in the log.
+		gs_texture_t *out_tex =
+			gs_texrender_get_texture(f->texrender_out);
+		blog(LOG_INFO,
+		     LOG_TAG
+		     " stages frame %llu: pyramid=%s flow=%s blur=%s fallback=%s draw=%s | capture %s %ux%u (last max luma %.2f) | output %s %ux%u (last max luma %.2f) | delivery=processed",
+		     (unsigned long long)f->frame_counter,
+		     f->diag_pyramid_ok ? "ok" : "FAIL",
+		     f->diag_flow_ok ? "ok" : "FAIL",
+		     f->diag_blur_ok ? "ok" : "FAIL",
+		     f->diag_fallback_ok ? "ok" : "n/a",
+		     f->diag_draw_ok ? "ok" : "FAIL",
+		     cur_tex ? "ok" : "NULL",
+		     cur_tex ? gs_texture_get_width(cur_tex) : 0,
+		     cur_tex ? gs_texture_get_height(cur_tex) : 0,
+		     (double)f->last_cur_max_luma,
+		     out_tex ? "ok" : "NULL",
+		     out_tex ? gs_texture_get_width(out_tex) : 0,
+		     out_tex ? gs_texture_get_height(out_tex) : 0,
+		     (double)f->last_out_max_luma);
 	}
 
 	// 5. History swaps. cur / prev_in / prev / out are independent

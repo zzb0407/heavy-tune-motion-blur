@@ -1,6 +1,10 @@
-// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.7
+// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.8
 // Dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
+//
+// v1.0.8: no shader changes. The black-screen fix is C++-only
+// (content verification + raw-frame fallback via end()); see
+// src/motion-blur-filter.cpp.
 //
 // v1.0.7: CI-only change (the smoke-test job now runs even when the
 // Ubuntu package step fails); no shader changes since v1.0.6.

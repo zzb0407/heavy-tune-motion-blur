@@ -23,6 +23,39 @@ struct motion_blur_filter {
 	gs_texrender_t *flow_dil; // dilated backward flow at level 0 (RGBA16F)
 	gs_texrender_t *cut_tex;  // 1x1 scene-cut score (RGBA)
 	gs_stagesurf_t *cut_stage; // 1x1 staging surface for cut-score readback
+
+	// v1.0.8: ground-truth content verification. The v1.0.7
+	// real-machine §0 failure proved that "passes executed" and
+	// "rendered count grew" can all be true while the screen is
+	// black, and that the Blur GPU timer reads ~0.00 ms while the
+	// output is black. Throttled stage-surface readbacks sample the
+	// capture and the final output; a proven-black processed output
+	// latches raw-frame delivery via obs_source_process_filter_end().
+	gs_stagesurf_t *out_stage; // staging surface, final output
+	gs_stagesurf_t *cur_stage; // staging surface, capture
+	uint32_t stage_w; // size the staging surfaces were created at
+	uint32_t stage_h;
+	bool out_staged; // output was staged, readback pending
+	bool cur_staged; // capture was staged, readback pending
+	bool content_check_available; // staging surfaces created OK
+	bool content_check_warn_logged; // staging-failure warning logged
+	bool output_black_latched; // last check proved the output black
+	bool capture_black_latched; // last check proved the capture black
+	bool output_verified; // at least one check found non-black output
+	bool output_verified_logged; // one-time runtime-proof log
+	bool capture_verified_logged; // one-time capture-proof log
+	bool raw_latch_logged; // throttled "delivering raw" log flag
+	float last_out_max_luma; // max sampled luma, last output check
+	float last_out_mean_luma;
+	float last_cur_max_luma; // max sampled luma, last capture check
+	float last_cur_mean_luma;
+	// Per-stage execution flags from the last processed run
+	// (for the throttled diagnostics log).
+	bool diag_pyramid_ok;
+	bool diag_flow_ok;
+	bool diag_blur_ok;
+	bool diag_fallback_ok;
+	bool diag_draw_ok; // draw_raw_once actually drew a sprite
 	gs_effect_t *effect;
 
 	// GPU timestamp queries (flow section + blur pass) and the
