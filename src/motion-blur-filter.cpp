@@ -1,4 +1,22 @@
 // heavy-tune-motion-blur — Real-time Motion Blur filter for OBS Studio
+// v1.0.6: the 8 independent-review items + the black-screen audit.
+//   * draw_pass() disables blending + clears the target and returns
+//     true only if a shader pass actually executed (no more
+//     black/empty texrender drawn as if it were a frame).
+//   * Exactly one screen draw per frame: end() is no longer called
+//     on any path that draws processed output (it double-composited
+//     semi-transparent sources); every failure falls through to a
+//     safety net that draws the captured raw frame once.
+//   * First-frame history is substituted with the current frame
+//     explicitly (the old NULL check could not detect an unwritten
+//     texture object), so the blur trail can never sample black.
+//   * GPU timers are optional and no longer gate the flow pipeline.
+//   * Transparent pixels carry no flow (alpha-weighted luma, flow
+//     alpha channel, Dilate skips transparent pixels) and the
+//     fallback no longer interpolates alpha.
+//   * "flow pipeline initialized" is labelled init-only; a one-time
+//     runtime log fires when flow first completes a frame.
+//
 // v1.0.4: dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
 //
@@ -6,12 +24,13 @@
 //   * motion-blur.effect now declares `uniform float4x4 ViewProj;`
 //     (v1.0.3 failed to compile all six techniques on OBS 33.0.3 with
 //     X3004 undeclared identifier 'ViewProj').
-//   * Null-effect render path is now explicit: end() is always called
-//     after a successful begin(), and when the custom effect failed to
-//     load the filter draws the captured raw frame itself with the
-//     default effect and logs "effect unavailable — showing raw frame".
-//     The old code returned before run_fallback() with only the
-//     incidental end() draw as the passthrough.
+//   * Null-effect render path is now explicit: when the custom effect
+//     failed to load the filter draws the captured raw frame itself
+//     with the default effect and logs "effect unavailable — showing
+//     raw frame". (v1.0.6 supersedes the v1.0.4 wording "end() is
+//     always called": end() is now only the last-resort raw draw when
+//     no frame was captured at all — see the exactly-one-draw rule in
+//     filter_video_render.)
 //   * The gray pyramid is built only on the flow path, so a pyramid
 //     failure can never block the temporal fallback.
 //
@@ -36,9 +55,12 @@
 // panel says so.
 //
 // Stage 0 fixes (kept): the output renders into a separate
-// texrender_out, never into a texrender being sampled, and
-// obs_source_process_filter_end is called with the default effect
-// passed into video_render, never with the unset-param blur effect.
+// texrender_out, never into a texrender being sampled. The v1.0.4 rule
+// "end() is called with the default effect passed into video_render,
+// never with the unset-param blur effect" still holds for the one
+// remaining end() call (the last-resort raw draw); v1.0.6 adds the
+// exactly-one-draw rule — end() is NOT called on any path that draws
+// processed output.
 
 #include "motion-blur-filter.h"
 
@@ -84,9 +106,20 @@ static void set_float(gs_eparam_t *p, float v)
 		gs_effect_set_float(p, v);
 }
 
-// Draw one fullscreen pass into a texrender. The sprite texture must
-// be the same texture bound to the effect's "image" uniform:
-// gs_draw_sprite binds its argument to "image".
+// Draw one fullscreen pass into a texrender. Returns true ONLY if at
+// least one shader pass actually executed (v1.0.6, item 3 — the old
+// code returned true unconditionally, so a technique that never ran
+// left a black/empty texrender behind and the caller drew it to the
+// screen as if it were a real frame).
+//
+// Offscreen write state (v1.0.6, item 1): the target is cleared and
+// drawn with blending DISABLED. PSLK/PSDilate output alpha 0, which
+// under OBS's default SRCALPHA/INVSRCALPHA blending
+// (libobs/graphics/graphics.c: the default blend state) writes
+// nothing — the flow textures would stay uninitialized/stale and Blur
+// would read garbage. With blending off the shader output is written
+// verbatim. (OBS's own filter begin() does the same: blend push +
+// vec4_zero clear — libobs/obs-source.c.)
 static bool draw_pass(gs_texrender_t *target, uint32_t w, uint32_t h,
 		      gs_effect_t *fx, const char *tech,
 		      gs_texture_t *sprite)
@@ -95,11 +128,37 @@ static bool draw_pass(gs_texrender_t *target, uint32_t w, uint32_t h,
 	if (!gs_texrender_begin(target, w, h))
 		return false;
 	gs_ortho(0.0f, (float)w, 0.0f, (float)h, -100.0f, 100.0f);
+	struct vec4 clear_color;
+	vec4_zero(&clear_color);
+	gs_blend_state_push();
+	gs_enable_blending(false);
+	gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+	bool ran = false;
 	while (gs_effect_loop(fx, tech)) {
 		gs_draw_sprite(sprite, 0, w, h);
+		ran = true;
 	}
+	gs_enable_blending(true);
+	gs_blend_state_pop();
 	gs_texrender_end(target);
-	return true;
+	if (!ran) {
+		blog(LOG_ERROR,
+		     LOG_TAG
+		     " draw_pass: technique '%s' executed zero passes",
+		     tech);
+	}
+	return ran;
+}
+
+// Draw a texture to the screen exactly once with the default effect
+// (the single-draw passthrough / safety net, v1.0.6 item 2).
+static void draw_raw_once(gs_texture_t *tex, uint32_t width,
+			  uint32_t height)
+{
+	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+	while (gs_effect_loop(def, "Draw")) {
+		gs_draw_sprite(tex, 0, width, height);
+	}
 }
 
 // Small insertion sort for percentile computation (n <= 120).
@@ -348,8 +407,18 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 	bool tex_ok = f->texrender_prev && f->texrender_cur &&
 		      f->texrender_out && f->texrender_prev_in &&
 		      f->flow_fwd && f->flow_dil && f->cut_tex &&
-		      f->cut_stage && f->timer_flow && f->timer_blur &&
-		      f->timer_range;
+		      f->cut_stage;
+	// v1.0.6 (item 7): GPU timers are OPTIONAL and must NOT gate
+	// the flow pipeline. A failed timer used to disable all of flow;
+	// now a missing timer only means GPU timing is not logged.
+	// Every timer call site already guards NULL (gs_timer_begin/end
+	// in filter_video_render, collect_timer, and the range prime
+	// above), so removing the timers from tex_ok is safe.
+	if (!f->timer_flow || !f->timer_blur || !f->timer_range) {
+		blog(LOG_INFO,
+		     LOG_TAG
+		     " GPU timers unavailable — GPU timing will not be logged (flow pipeline unaffected)");
+	}
 	for (int i = 0; i < FLOW_LEVELS; i++) {
 		tex_ok = tex_ok && f->gray_cur[i] && f->gray_prev[i] &&
 			 f->flow[i];
@@ -358,7 +427,7 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 		f->flow_available = false;
 		blog(LOG_WARNING,
 		     LOG_TAG
-		     " flow pipeline DISABLED: a texrender, stage surface or GPU timer failed to create; using temporal-accumulation fallback");
+		     " flow pipeline DISABLED: a texrender or stage surface failed to create; using temporal-accumulation fallback");
 	}
 
 	char *effect_path = obs_module_file("motion-blur.effect");
@@ -378,8 +447,8 @@ static void *filter_create(obs_data_t *settings, obs_source_t *source)
 
 	blog(LOG_INFO,
 	     LOG_TAG
-	     " created: flow pipeline %s (HLSL pyramid Lucas-Kanade; falls back to temporal accumulation when unavailable)",
-	     f->flow_available ? "available" : "UNAVAILABLE");
+	     " created: flow pipeline %s (initialization only — runtime proof is the 'flow first completed a frame' log line, not this line; falls back to temporal accumulation when unavailable)",
+	     f->flow_available ? "initialized" : "UNAVAILABLE");
 
 	filter_update(f, settings);
 	return f;
@@ -555,15 +624,31 @@ static bool run_flow(struct motion_blur_filter *f)
 static bool run_blur(struct motion_blur_filter *f, gs_texture_t *cur_tex,
 		     uint32_t width, uint32_t height)
 {
-	gs_texture_t *prev_in =
-		gs_texrender_get_texture(f->texrender_prev_in);
-	gs_texture_t *prev_out =
-		gs_texrender_get_texture(f->texrender_prev);
 	gs_texture_t *flow_dil = gs_texrender_get_texture(f->flow_dil);
 	gs_texture_t *flow_fwd = gs_texrender_get_texture(f->flow_fwd);
 	gs_texture_t *cut = gs_texrender_get_texture(f->cut_tex);
 	if (!flow_dil || !flow_fwd || !cut)
 		return false;
+	// v1.0.6 black-screen fix: on the first frame the history
+	// textures (previous input / previous output) have NEVER been
+	// written. Their texture objects exist (created in
+	// filter_create), so a NULL check cannot detect that — and the
+	// old code bound the unwritten textures, so the trail sampled
+	// black/undefined pixels. Substitute the current frame
+	// EXPLICITLY on the first frame, so the trail can only ever
+	// sample real frame content. This is the second, independent
+	// guard next to the first_frame shader uniform (which forces the
+	// blur weight to 0); either guard alone prevents a black first
+	// frame, and both together close it even if the installed
+	// effect/DLL combination is mismatched.
+	gs_texture_t *prev_in =
+		f->first_frame
+			? cur_tex
+			: gs_texrender_get_texture(f->texrender_prev_in);
+	gs_texture_t *prev_out =
+		f->first_frame
+			? cur_tex
+			: gs_texrender_get_texture(f->texrender_prev);
 	if (!prev_in)
 		prev_in = cur_tex;
 	if (!prev_out)
@@ -592,10 +677,10 @@ static bool run_blur(struct motion_blur_filter *f, gs_texture_t *cur_tex,
 	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_out);
 	if (!out_tex)
 		return false;
-	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	while (gs_effect_loop(def, "Draw")) {
-		gs_draw_sprite(out_tex, 0, width, height);
-	}
+	// Single draw (v1.0.6, item 2): this is the ONLY screen draw on
+	// the flow path — obs_source_process_filter_end() is deliberately
+	// NOT called (see filter_video_render).
+	draw_raw_once(out_tex, width, height);
 	return true;
 }
 
@@ -624,10 +709,10 @@ static bool run_fallback(struct motion_blur_filter *f,
 	gs_texture_t *out_tex = gs_texrender_get_texture(f->texrender_out);
 	if (!out_tex)
 		return false;
-	gs_effect_t *def = obs_get_base_effect(OBS_EFFECT_DEFAULT);
-	while (gs_effect_loop(def, "Draw")) {
-		gs_draw_sprite(out_tex, 0, width, height);
-	}
+	// Single draw (v1.0.6, item 2): this is the ONLY screen draw on
+	// the fallback path — obs_source_process_filter_end() is
+	// deliberately NOT called (see filter_video_render).
+	draw_raw_once(out_tex, width, height);
 	return true;
 }
 
@@ -748,31 +833,26 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		f->frames_skipped++;
 	}
 
-	// 2. Finalize the filter exactly as OBS documents it: end()
-	// draws the filter's internal texrender (the raw input frame)
-	// with the default effect passed into video_render. The custom
-	// blur effect must NEVER be passed to end() before its parameters
-	// are set — the old code did that, so the first pass ran with
-	// stale params. The raw frame drawn here is fully covered by the
-	// opaque output drawn in step 4, so it is only one wasted pass,
-	// not a visible artifact.
+	// 2. Exactly-one-draw rule (v1.0.6, item 2). The filter draws to
+	// the screen EXACTLY ONCE per frame. obs_source_process_filter_end
+	// draws the raw frame itself (libobs/obs-source.c:
+	// render_filter_tex / render_filter_bypass), so calling it AND
+	// drawing the processed output double-composites
+	// semi-transparent sources (the raw frame is blended once, the
+	// processed frame again on top of it). end() is therefore NOT
+	// called on any path that draws processed output. Skipping end()
+	// leaves no dangling state: begin() already ended its internal
+	// texrender, and filter_bypass_active is reset by the next
+	// begin(). end() survives only as the last-resort raw draw in
+	// step 3, when we hold no frame texture of our own at all.
 	//
-	// v1.0.4: end() is now ALWAYS reached after a successful begin()
-	// (the old code could return before it). Per libobs
-	// (obs-source.c): in bypass mode end() renders the target
-	// directly with the default effect; otherwise it draws the
-	// internal filter texrender's texture with the default effect.
-	// Either way the raw frame is on screen at this point.
-	obs_source_process_filter_end(f->source, effect, width, height);
-
-	// 3. Null-effect passthrough (v1.0.4). The raw frame is already
-	// on screen from end(), but end() alone is not the guarantee:
-	// in texrender mode it draws nothing if OBS's internal texrender
-	// holds no texture. So when the custom effect failed to load (or
-	// the capture above failed) we ALSO draw our own captured frame
-	// with the default effect — the same pattern run_blur /
-	// run_fallback use — and log once. This path never touches
-	// f->effect, so a NULL effect cannot crash or black-screen.
+	// 3. Null-effect passthrough (v1.0.4, kept). When the custom
+	// effect failed to load (or the capture above failed) we draw
+	// our own captured frame once with the default effect and log
+	// once. This path never touches f->effect, so a NULL effect
+	// cannot crash or black-screen. Only when we have NO captured
+	// frame either do we fall back to end() and let OBS draw the raw
+	// frame itself.
 	if (!f->effect || !cur_tex) {
 		if (!f->effect && !f->effect_unavailable_logged) {
 			blog(LOG_WARNING,
@@ -780,11 +860,10 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 			f->effect_unavailable_logged = true;
 		}
 		if (cur_tex) {
-			gs_effect_t *def =
-				obs_get_base_effect(OBS_EFFECT_DEFAULT);
-			while (gs_effect_loop(def, "Draw")) {
-				gs_draw_sprite(cur_tex, 0, width, height);
-			}
+			draw_raw_once(cur_tex, width, height);
+		} else {
+			obs_source_process_filter_end(f->source, effect,
+						      width, height);
 		}
 		return;
 	}
@@ -805,35 +884,52 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	// On the first flow frame both pyramids come from the current
 	// frame, so the flow is ~0 and the blur weight is forced to 0 by
 	// the first_frame uniform.
+	//
+	// v1.0.6: NO early returns after this point. Every failure falls
+	// through to the safety net below, which draws the captured raw
+	// frame once — a failed render step can never leave the screen
+	// empty (the old code returned after end(), which was the only
+	// thing keeping the raw frame on screen).
 	bool ok = false;
 	if (use_flow) {
+		bool pyramid_ok = true;
 		if (!build_gray_pyramid(f, cur_tex, f->gray_cur)) {
 			blog(LOG_ERROR, LOG_TAG " gray pyramid build failed");
-			f->first_frame = true;
-			return;
-		}
-		if (f->first_frame &&
-		    !build_gray_pyramid(f, cur_tex, f->gray_prev)) {
+			pyramid_ok = false;
+		} else if (f->first_frame &&
+			   !build_gray_pyramid(f, cur_tex, f->gray_prev)) {
 			blog(LOG_ERROR,
 			     LOG_TAG
 			     " previous-frame gray pyramid build failed");
-			f->first_frame = true;
-			return;
+			pyramid_ok = false;
 		}
-		if (f->timer_flow)
-			gs_timer_begin(f->timer_flow);
-		ok = run_flow(f);
-		if (f->timer_flow)
-			gs_timer_end(f->timer_flow);
-		if (ok) {
-			if (f->timer_blur)
-				gs_timer_begin(f->timer_blur);
-			ok = run_blur(f, cur_tex, width, height);
-			if (f->timer_blur)
-				gs_timer_end(f->timer_blur);
+		if (pyramid_ok) {
+			if (f->timer_flow)
+				gs_timer_begin(f->timer_flow);
+			ok = run_flow(f);
+			if (f->timer_flow)
+				gs_timer_end(f->timer_flow);
+			if (ok) {
+				if (f->timer_blur)
+					gs_timer_begin(f->timer_blur);
+				ok = run_blur(f, cur_tex, width, height);
+				if (f->timer_blur)
+					gs_timer_end(f->timer_blur);
+			}
+			if (ok) {
+				handle_cut_readback(f);
+				// v1.0.6: one-time RUNTIME proof that the
+				// flow path actually completed a frame.
+				// The init-time "flow pipeline initialized"
+				// line cannot prove LK works.
+				if (!f->flow_first_logged) {
+					blog(LOG_INFO,
+					     LOG_TAG
+					     " flow first completed a frame (runtime proof the LK pipeline runs; the init-time 'flow pipeline initialized' line alone is not proof)");
+					f->flow_first_logged = true;
+				}
+			}
 		}
-		if (ok)
-			handle_cut_readback(f);
 	} else {
 		ok = run_fallback(f, cur_tex, width, height);
 	}
@@ -842,6 +938,10 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		     LOG_TAG " render pass failed (%s path), showing raw frame",
 		     use_flow ? "flow" : "fallback");
 		f->first_frame = true;
+		// Safety net: the raw frame stays on screen. end() was
+		// deliberately not called above, so this is the single
+		// draw for this frame.
+		draw_raw_once(cur_tex, width, height);
 		return;
 	}
 

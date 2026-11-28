@@ -1,6 +1,17 @@
-// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.5
+// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.6
 // Dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
+//
+// v1.0.6 fixes (independent review of v1.0.5 + black-screen audit):
+//   * PSGray weights luma by alpha, PSGray/PSLK carry the source
+//     alpha through the pyramid into the flow texture's .a, and
+//     PSDilate skips transparent pixels — transparent pixels can no
+//     longer generate or spread false motion.
+//   * PSFallback no longer interpolates alpha; the output alpha is
+//     always the input alpha.
+//   * PSLK's .a is now the source alpha (was 0.0); with blending
+//     disabled C++-side in draw_pass the flow texture is written
+//     verbatim either way.
 //
 // v1.0.5 fix: the static-protection uniform is named
 // `only_when_moving` (was `only_moving` in v1.0.4), matching the name
@@ -80,8 +91,12 @@ VertData VSDefault(VertData v_in)
 float4 PSGray(VertData v_in) : TARGET
 {
 	float4 c = image.Sample(textureSampler, v_in.uv);
-	float luma = dot(c.rgb, float3(0.299, 0.587, 0.114));
-	return float4(luma, luma, luma, 1.0);
+	// v1.0.6 (item 6): transparent pixels carry hidden RGB that
+	// must not create false motion — weight the luma by alpha, and
+	// carry the alpha down the pyramid in .a so LK can pass it on
+	// into the flow texture (PSLK reads image.a).
+	float luma = dot(c.rgb, float3(0.299, 0.587, 0.114)) * c.a;
+	return float4(luma, luma, luma, c.a);
 }
 
 // ---- LK: one Lucas-Kanade solve at one pyramid level ----
@@ -153,7 +168,14 @@ float4 PSLK(VertData v_in) : TARGET
 	float2 f = d0 + d;
 	float res = abs(image2.Sample(textureSampler, uv + f * texel).r -
 			image.Sample(textureSampler, uv).r);
-	return float4(f, res, 0.0);
+	// v1.0.6 (item 6): carry the source alpha in .a (image here is
+	// the gray pyramid, whose .a PSGray set to the source alpha).
+	// Dilate uses it to skip transparent pixels. Previously .a was
+	// 0.0, which also made the flow texture unwritable under OBS's
+	// default SRCALPHA blending (fixed C++-side in v1.0.6 by
+	// disabling blending in draw_pass).
+	float alpha = image.Sample(textureSampler, uv).a;
+	return float4(f, res, alpha);
 }
 
 // ---- Dilate: max-magnitude flow over a 9x9 neighborhood ----
@@ -170,6 +192,10 @@ float4 PSDilate(VertData v_in) : TARGET
 		int oy = (i / 9) - 4;
 		float2 off = float2((float)ox, (float)oy) * texel;
 		float4 s = image.Sample(textureSampler, uv + off);
+		// v1.0.6 (item 6): transparent pixels carry no motion —
+		// never let them win the dilation and spread false flow.
+		if (s.a < 0.5)
+			continue;
 		float m = length(s.xy);
 		if (m > best_mag) {
 			best_mag = m;
@@ -336,7 +362,13 @@ float4 PSFallback(VertData v_in) : TARGET
 	float weight = (diff < 0.02) ? 0.0 : blur_amount;
 	weight *= decay;
 
-	return lerp(cur, prev, weight);
+	// v1.0.6 (item 6): never interpolate alpha — the output alpha
+	// is always the input alpha. (Named `result`, not `out`: `out`
+	// is a reserved HLSL keyword — dxc caught that on the first
+	// validation pass.)
+	float4 result = lerp(cur, prev, weight);
+	result.a = cur.a;
+	return result;
 }
 
 technique Gray

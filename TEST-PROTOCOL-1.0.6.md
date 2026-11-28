@@ -1,53 +1,99 @@
-# HEAVY TUNE Motion Blur v1.0.5 — Test Protocol (run on the user's PC)
+# HEAVY TUNE Motion Blur v1.0.6 — Test Protocol (run on the user's PC)
 
 This document is for the user to run on their own PC (OBS Studio 33.0.3,
 1080p60, RTX 4070 Ti). No part of this protocol was run on the build VM —
-there is no OBS there. Every result below is **to be measured**, not claimed.
+there is no OBS there, except the headless CI smoke test (see the build
+report): portable OBS 33.0.3 on a Windows runner, media source + color
+source, ~25 s recording, log + non-black frame checks. That smoke test
+is the strongest check runnable without the user's machine; everything
+below is still **to be measured** on real footage, not claimed.
 
-v1.0.5 fixes one release-blocking bug found by independent review of
-v1.0.4: the C++ looked up the effect parameter "only_when_moving" while
-the effect declared "only_moving", so the lookup failed, the flow
-pipeline was DISABLED, and the filter silently ran the
-temporal-accumulation fallback — the user never got real optical flow.
-v1.0.5 also makes debug views 2 and 3 preserve the input alpha instead
-of forcing 1.0, so transparent sources stay transparent.
-Run §0 and §10 FIRST — they are the acceptance gate for this release.
-§1–§9 verify the flow engine itself (now that it can actually run).
+v1.0.6 fixes the 8 items from the independent review of v1.0.5, plus the
+black screen reported on the user's machine (filter enabled → picture
+black immediately, on a video source):
+
+- draw_pass() disables blending + clears the target and returns true
+  only if a shader pass actually executed (a technique that never ran
+  used to leave a black/empty texrender that was drawn as a frame).
+- Exactly one screen draw per frame: end() is no longer called on any
+  path that draws processed output (it double-composited
+  semi-transparent sources). Every failure falls through to a safety
+  net that draws the captured raw frame once.
+- First-frame history is substituted with the current frame explicitly
+  (the old NULL check could not detect an unwritten texture object),
+  so the blur trail can never sample black on frame 1.
+- GPU timers are optional and no longer gate the flow pipeline.
+- Transparent pixels carry no flow (alpha-weighted luma, flow alpha
+  channel, Dilate skips transparent pixels); the fallback no longer
+  interpolates alpha.
+- "flow pipeline initialized" is labelled init-only; a one-time
+  runtime log fires when flow first completes a frame.
+- The param checker now strips // and /* */ comments before both
+  checks; the PR workflow runs the checker like the push workflow.
+
+Run in this order: §0 → §1–§9 → §10–§11 → §12 (deliberate failure
+LAST). The old order ("§0 and §10 first") contradicted §10's own text
+("do it AFTER §0–§9 pass") and is fixed here.
 
 ## 0. Setup + compile acceptance (the gate — do this first)
 
-1. Close OBS. Replace the plugin folder with the v1.0.5 DLL zip contents
-   (do NOT delete your existing plugin backup; install into a copy or keep
-   the old folder aside).
+1. Close OBS completely before copying files (Windows locks the DLL
+   while OBS is running — a copy made with OBS open silently leaves
+   the OLD DLL in place). Check there is only ONE copy of the plugin
+   in total: either `%ProgramData%\obs-studio\plugins\
+   heavy-tune-motion-blur\` or `%APPDATA%\obs-studio\plugins\
+   heavy-tune-motion-blur\`, not both. Replace the plugin folder with
+   the v1.0.6 DLL zip contents (do NOT delete your existing plugin
+   backup; install into a copy or keep the old folder aside).
 2. Open OBS, add the filter **实时动态模糊** to a 1080p60 gameplay source.
 3. Open the OBS log (`%APPDATA%\obs-studio\logs\`) after starting OBS and
    confirm these lines exist:
-   - `[heavy-tune-motion-blur] loaded v1.0.5`
+   - `[heavy-tune-motion-blur] loaded v1.0.6`
    - `[heavy-tune-motion-blur] effect loaded: motion-blur.effect`
-   - `[heavy-tune-motion-blur] created: flow pipeline available ...`
+   - `[heavy-tune-motion-blur] created: flow pipeline initialized ...`
+     (v1.0.6 rewords this: "initialized", NOT "available" — the init
+     line alone is not proof the flow works.)
    - There must be NO `error X3004`, NO `undeclared identifier`, NO
      `effect parameter missing` warning and NO `flow pipeline DISABLED`
      warning. All six techniques (Gray, LK, Dilate, CutScore, Blur,
      Fallback) compile only if none of those lines appear — the log is
      the only proof; the CI build compiles C++ only and never proves
      the shaders compile.
-   - **v1.0.5 gate, specific to this release:** the log must NOT contain
-     `effect parameter missing: only_when_moving` and must NOT contain
-     `flow pipeline DISABLED`. In v1.0.4 those two lines DID appear
-     (the parameter name mismatch disabled the flow pipeline) — if
-     they appear in v1.0.5, the release has failed its gate even if
-     everything else looks fine. The correct line is
-     `created: flow pipeline available ...`, not `UNAVAILABLE` and not
-     a fallback warning.
+   - **v1.0.6 gate, specific to this release:** the log must NOT contain
+     `draw_pass: technique` (a technique executed zero passes) and must
+     NOT contain `render pass failed`. If either appears, the release
+     has failed its gate even if the picture looks fine — send the log.
    - If any of those error lines appear, stop and send the log lines —
      the release has failed its gate.
-4. Set: Blur Amount 0.65, Shutter 180, Motion Threshold 1.0 px/frame,
+4. Play moving footage for a few seconds, then check the log again for
+   the one-time runtime line:
+   - `[heavy-tune-motion-blur] flow first completed a frame ...`
+   This is the runtime proof the LK pipeline actually ran. The init
+   line in step 3 cannot prove it.
+5. Set: Blur Amount 0.65, Shutter 180, Motion Threshold 1.0 px/frame,
    Sampling Quality Medium (8 taps), Only-when-moving ON, Debug view Off.
-5. Enable/disable check: with the filter enabled the picture is normal
+6. Enable/disable check: with the filter enabled the picture is normal
    (original + blur on moving parts). Click the eye icon to disable the
    filter — the picture must stay normal. Re-enable — normal again.
    **Pass:** picture normal in all three states, no black frame at any
    point. **Fail:** any black screen, freeze, or missing picture.
+7. Media source, first frame (the reported black-screen case — the
+   most important check in this release):
+   - Add a media source playing a video file (looping), or use the
+     video source the black screen was seen on. Without the filter the
+     video shows fine.
+   - With the video playing, enable the filter **实时动态模糊** on it.
+   - **Pass:** the picture stays visible on the VERY FIRST frame after
+     enabling — never black on enable, never black at any point.
+     Disable and re-enable again: still visible immediately, every time.
+   - **Fail:** the picture goes black the moment the filter is enabled,
+     or black on any later frame. If it fails, note the exact version
+     in the log (`loaded v...`), the source type, and send the log
+     lines: `effect unavailable`, `render pass failed`, `texrender_cur
+     begin failed`, `draw_pass: technique`, `flow first completed a
+     frame` (present or absent). Those lines distinguish the failure
+     modes: missing effect / failed render pass / failed capture /
+     zero-pass technique / flow never ran.
 
 ## 1. Original vs Motion Vectors comparison (the key check)
 
@@ -60,11 +106,9 @@ Run §0 and §10 FIRST — they are the acceptance gate for this release.
    gray; the flow field follows the moving shapes, not random noise.
    **Fail:** the whole screen is dark gray (no flow), or everything is
    magenta (flow unreliable), or the colors do not follow the motion.
-   Note: in v1.0.4 this check would have shown an all-gray screen,
-   because the flow pipeline was disabled by the parameter name bug —
-   that is exactly what v1.0.5 must NOT show. A full-screen gray or
-   abnormal magenta debug view 3 in v1.0.5 means the flow is still not
-   running: check the log for `flow pipeline available` first.
+   A full-screen gray or abnormal magenta debug view 3 means the flow
+   is still not running: check the log for `flow first completed a
+   frame` first.
 5. Switch back to Off and confirm the normal output looks like the
    original frame plus blur on moving parts only.
 
@@ -145,6 +189,8 @@ Run §0 and §10 FIRST — they are the acceptance gate for this release.
    `[heavy-tune-motion-blur] GPU timing 1920x1080: flow P50 ... P95 ...
    | blur P50 ... P95 ...` (logged every 600 frames = every 10 s).
    Copy the last few lines — those are the measured GPU times.
+   (If a GPU timer failed to create, those lines simply do not appear
+   — the flow still runs; note it and move on.)
 3. OBS Stats (View -> Stats): note **Frames missed due to rendering
    lag** and **Frames skipped due to encoding lag** before and after the
    10-minute run.
@@ -158,10 +204,48 @@ Run §0 and §10 FIRST — they are the acceptance gate for this release.
    the two — motion starts at the same moment on both.
    (The flow is backward flow, designed for zero added latency.)
 
-## 10. Deliberate effect failure — the raw frame must survive
+## 10. Transparent source — the picture must stay transparent
 
-This tests the v1.0.4 null-effect fix (kept in v1.0.5). Do it AFTER §0–§9 pass, so a
-good install is the baseline.
+This tests the v1.0.5 alpha fix (debug views 2 and 3 no longer force
+alpha to 1.0; the blurred output and fallback already preserved it)
+and the v1.0.6 alpha flow mask (transparent pixels carry no flow).
+
+1. Add a source with transparency to the scene — e.g. a PNG image with
+   a transparent background, a lower-third graphic, or a browser source
+   with a transparent page — and put it over a different scene
+   background so the transparent areas are visible.
+2. Add the filter to that source. Set Debug view = **Off** (normal
+   output). Move/animate the transparent source if possible.
+3. **Pass:** the transparent regions stay transparent — you see the
+   scene behind them, no black box, no opaque rectangle around the
+   graphic, in normal output and in all four debug views.
+   **Fail:** any black box or opaque rectangle appears where the source
+   is transparent, in any debug view.
+4. Also check Debug view = **Motion vectors** on the transparent
+   source: moving transparent pixels show flow colors; fully
+   transparent pixels show nothing (they carry no motion), never an
+   opaque magenta/gray block. (v1.0.6: hidden RGB in transparent
+   areas must not create false flow, and Dilate must not spread it.)
+
+## 11. Texture-fetch failure — log-watch only (cannot be forced)
+
+A failed capture of the input frame (`texrender_cur begin failed`)
+cannot be triggered on demand from the UI, so there is no manual test
+for it. It is verified by code inspection: the capture is tolerant,
+and on any render failure the safety net draws the captured raw frame
+once. What you can do:
+
+1. After any long session, search the OBS log for
+   `texrender_cur begin failed` and for `render pass failed`.
+2. If either line EVER appears, the picture must still have been normal
+   at that moment (no black frame) — the log line itself is the only
+   visible trace. If you saw a black frame at the same time, report it
+   with the timestamp.
+
+## 12. Deliberate effect failure — the raw frame must survive
+
+This tests the v1.0.4 null-effect fix (kept in v1.0.5 and v1.0.6). Do
+it LAST, after §0–§11 pass, so a good install is the baseline.
 
 1. Close OBS.
 2. Go to the plugin folder
@@ -186,55 +270,24 @@ good install is the baseline.
 6. Restore: close OBS, rename `motion-blur.effect.BAK` back to
    `motion-blur.effect`, open OBS. The filter must work again:
    the log shows `effect loaded: motion-blur.effect` and
-   `flow pipeline available`, and the blur is back.
-
-## 11. Transparent source — the picture must stay transparent
-
-This tests the v1.0.5 alpha fix (debug views 2 and 3 no longer force
-alpha to 1.0; the blurred output and fallback already preserved it).
-
-1. Add a source with transparency to the scene — e.g. a PNG image with
-   a transparent background, a lower-third graphic, or a browser source
-   with a transparent page — and put it over a different scene
-   background so the transparent areas are visible.
-2. Add the filter to that source. Set Debug view = **Off** (normal
-   output). Move/animate the transparent source if possible.
-3. **Pass:** the transparent regions stay transparent — you see the
-   scene behind them, no black box, no opaque rectangle around the
-   graphic, in normal output and in all four debug views.
-   **Fail:** any black box or opaque rectangle appears where the source
-   is transparent, in any debug view.
-4. Also check Debug view = **Motion vectors** on the transparent
-   source: moving transparent pixels show flow colors; fully
-   transparent pixels show nothing (they carry no motion), never an
-   opaque magenta/gray block.
-
-## 12. Texture-fetch failure — log-watch only (cannot be forced)
-
-A failed capture of the input frame (`texrender_cur begin failed`)
-cannot be triggered on demand from the UI, so there is no manual test
-for it. It is verified by code inspection: the capture is tolerant,
-`obs_source_process_filter_end()` is still reached, and the raw frame
-is drawn. What you can do:
-
-1. After any long session, search the OBS log for
-   `texrender_cur begin failed`.
-2. If that line EVER appears, the picture must still have been normal
-   at that moment (no black frame) — the log line itself is the only
-   visible trace. If you saw a black frame at the same time, report it
-   with the timestamp.
+   `flow pipeline initialized`, and the blur is back.
 
 ## 13. What to send back
 
-- §0 and §10 first: did all six techniques compile (log lines above)?
-  Does the log say `flow pipeline available` (not `DISABLED` /
-  `UNAVAILABLE` / fallback)? Did the deliberate-failure test show the
+- §0 and §12: did all six techniques compile (log lines above)?
+  Does the log say `flow pipeline initialized` (not `DISABLED` /
+  `UNAVAILABLE` / fallback)? Did the runtime line `flow first
+  completed a frame` appear? Did the deliberate-failure test show the
   raw frame?
+- §0 step 7: does a video/media source stay visible from the very
+  first frame after enabling the filter?
 - §1: does debug view 3 show real motion vectors (not full-screen
   gray, not abnormal magenta)?
-- §11: does a transparent source stay transparent in all debug views?
+- §10: does a transparent source stay transparent in all debug views,
+  with no false flow in fully transparent areas?
 - Which of §1–§9 passed / failed, with screenshots of the debug views.
-- The OBS log lines: `loaded v1.0.5`, `flow pipeline available`,
-  `GPU timing ...` lines, any `scene cut detected` lines, and any
-  `WARNING`/`ERROR` lines from `[heavy-tune-motion-blur]`.
+- The OBS log lines: `loaded v1.0.6`, `flow pipeline initialized`,
+  `flow first completed a frame`, `GPU timing ...` lines, any `scene
+  cut detected` lines, and any `WARNING`/`ERROR` lines from
+  `[heavy-tune-motion-blur]`.
 - OBS Stats numbers (rendering lag / encoding lag) and GPU memory delta.

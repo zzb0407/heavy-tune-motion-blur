@@ -74,6 +74,7 @@ struct motion_blur_filter {
 	bool first_frame;
 	bool reset_pending; // cut detected last frame: reset history now
 	bool flow_available; // false -> temporal-accumulation fallback (logged)
+	bool flow_first_logged; // one-time runtime proof log (v1.0.6)
 	bool fallback_logged;
 	bool effect_unavailable_logged; // "effect unavailable" warning logged once
 	bool cut_staged; // a cut score has been staged for readback

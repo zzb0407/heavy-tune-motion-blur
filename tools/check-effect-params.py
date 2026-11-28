@@ -19,6 +19,13 @@ Checks (all must pass):
      the shader code outside its own declaration line. (The reverse
      bug class: effect declares one name, the shader uses another.)
 
+v1.0.6 (item 4): comments are stripped BEFORE both checks. The old
+code stripped only the declaration lines, so a name surviving only
+in a // or /* */ comment still counted as "used" — a rename of the
+shader's USE of a uniform (not its declaration) passed the checker
+while the uniform was really dead. A commented-out declaration is
+likewise not a real declaration: it must not satisfy check 1.
+
 Note on ViewProj: it is declared in the effect and used by VSDefault,
 but the C++ never looks it up — OBS sets it per draw. That is correct
 and is NOT a mismatch: check 1 only requires lookups to be a subset of
@@ -52,9 +59,16 @@ def main() -> int:
 
     lookups = sorted(set(
         re.findall(r'find_param\s*\(\s*fx\s*,\s*"([^"]+)"', cpp)))
+
+    # v1.0.6 (item 4): strip comments BEFORE both checks, so a name
+    # surviving only in a comment counts as neither declared nor
+    # used. /* */ first (may span lines), then // to end of line.
+    fx_code = re.sub(r'/\*.*?\*/', '', fx, flags=re.S)
+    fx_code = re.sub(r'//.*$', '', fx_code, flags=re.M)
+
     declared = sorted(set(re.findall(
         r'^\s*uniform\s+(?:float4x4|float|texture2d)\s+(\w+)\s*;',
-        fx, re.M)))
+        fx_code, re.M)))
 
     print(f"C++ lookups ({len(lookups)}): {', '.join(lookups)}")
     print(f"Effect uniforms ({len(declared)}): {', '.join(declared)}")
@@ -70,8 +84,8 @@ def main() -> int:
 
     # Check 2: every declared uniform must be used by shader code.
     # Strip the declaration lines first so a name does not "use"
-    # itself.
-    body = re.sub(r'^\s*uniform\s+.*$', '', fx, flags=re.M)
+    # itself. Comments were already stripped above.
+    body = re.sub(r'^\s*uniform\s+.*$', '', fx_code, flags=re.M)
     for name in declared:
         if not re.search(r'\b' + re.escape(name) + r'\b', body):
             errors.append(

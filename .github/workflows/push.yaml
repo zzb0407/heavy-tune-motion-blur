@@ -130,3 +130,206 @@ jobs:
             ${{ github.workspace }}/*.deb
             ${{ github.workspace }}/*.ddeb
             ${{ github.workspace }}/*.tar.xz
+
+  smoke-test:
+    # v1.0.6: headless OBS smoke test (the user demanded the build be
+    # TESTED BY US before delivery). Portable OBS 33.0.3 + the built
+    # plugin, a media source playing generated moving footage + a
+    # color source, both with the filter on, record ~25 s, then check
+    # (a) the OBS log for the load/flow lines with no X3004 and
+    # (b) the recording is NOT black — overall and on the FIRST frame.
+    # Non-blocking by design (continue-on-error): the verdict is
+    # written to the step summary + smoke-result.txt and the OBS log
+    # and recording are uploaded for inspection. A FAIL or
+    # ENV-BLOCKED verdict must be read from the job, not assumed away.
+    name: Headless OBS Smoke Test 🧪
+    if: github.ref_type == 'tag'
+    runs-on: windows-2022
+    needs: build-project
+    timeout-minutes: 25
+    continue-on-error: true
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Download Windows build artifact 📥
+        uses: actions/download-artifact@v4
+        with:
+          pattern: heavy-tune-motion-blur-*-windows-x64-*
+          path: smoke/plugin-artifact
+          merge-multiple: true
+
+      - name: Download portable OBS 33.0.3 📥
+        run: |
+          New-Item -ItemType Directory -Force -Path smoke | Out-Null
+          Invoke-WebRequest -Uri 'https://github.com/obsproject/obs-studio/releases/download/33.0.3/OBS-Studio-33.0.3-Windows-x64.zip' -OutFile smoke/obs.zip
+          Expand-Archive -Path smoke/obs.zip -DestinationPath smoke/obs-portable -Force
+          $obsExe = (Get-ChildItem -Recurse -Path smoke/obs-portable -Filter obs64.exe | Select-Object -First 1).FullName
+          if (-not $obsExe) { throw 'obs64.exe not found after extracting portable OBS' }
+          "OBS_EXE=$obsExe" >> $env:GITHUB_ENV
+          Write-Host "obs64.exe at $obsExe"
+
+      - name: Install ffmpeg (test video + frame checks) 📥
+        run: choco install ffmpeg -y --no-progress
+
+      - name: Set up plugin + scene + test video 🔧
+        run: |
+          $obsRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $env:OBS_EXE))
+          # The install zip inside the build artifact.
+          $installZip = (Get-ChildItem -Recurse -Path smoke/plugin-artifact -Filter *.zip | Select-Object -First 1).FullName
+          if (-not $installZip) { throw 'no install zip found in the Windows build artifact' }
+          $pluginDir = Join-Path $obsRoot 'config\obs-studio\plugins'
+          New-Item -ItemType Directory -Force -Path $pluginDir | Out-Null
+          Expand-Archive -Path $installZip -DestinationPath $pluginDir -Force
+          Write-Host "plugin installed from $installZip into $pluginDir"
+          Get-ChildItem -Recurse -Path $pluginDir | Select-Object FullName | Write-Host
+
+          New-Item -ItemType Directory -Force -Path C:\smoke-test\recordings | Out-Null
+          # Moving test footage: testsrc has real per-frame motion.
+          ffmpeg -hide_banner -loglevel error -f lavfi -i testsrc=duration=8:size=1920x1080:rate=30 -c:v libx264 -pix_fmt yuv420p -movflags +faststart C:\smoke-test\test.mp4
+          if (-not (Test-Path C:\smoke-test\test.mp4)) { throw 'test video was not generated' }
+
+          # Scene collection: a media source (the reported failing
+          # case — async video source) on top of a bright-red color
+          # source, the filter on BOTH.
+          $sceneLines = @(
+            '{',
+            '  "name": "Smoke",',
+            '  "current_scene": "Smoke",',
+            '  "scene_order": [ { "name": "Smoke" } ],',
+            '  "sources": [',
+            '    {',
+            '      "id": "color_source",',
+            '      "name": "TestColor",',
+            '      "settings": { "color": 4278190335, "width": 1920, "height": 1080 },',
+            '      "filters": [',
+            '        { "id": "motion_blur_filter", "name": "Motion Blur", "enabled": true,',
+            '          "settings": { "blur_amount": 0.65, "shutter_degrees": 180.0, "motion_threshold": 1.0, "decay": 0.85, "only_when_moving": true, "debug_mode": 0, "sampling_quality": 1 } }',
+            '      ]',
+            '    },',
+            '    {',
+            '      "id": "ffmpeg_source",',
+            '      "name": "TestVideo",',
+            '      "settings": { "local_file": "C:/smoke-test/test.mp4", "is_local_file": true, "looping": true, "hw_decode": false, "clear_on_media_end": false },',
+            '      "filters": [',
+            '        { "id": "motion_blur_filter", "name": "Motion Blur", "enabled": true,',
+            '          "settings": { "blur_amount": 0.65, "shutter_degrees": 180.0, "motion_threshold": 1.0, "decay": 0.85, "only_when_moving": true, "debug_mode": 0, "sampling_quality": 1 } }',
+            '      ]',
+            '    },',
+            '    {',
+            '      "id": "scene",',
+            '      "name": "Smoke",',
+            '      "settings": {',
+            '        "items": [',
+            '          { "name": "TestColor", "id": 1, "x": 0, "y": 0, "scale": { "x": 1.0, "y": 1.0 }, "visible": true },',
+            '          { "name": "TestVideo", "id": 2, "x": 0, "y": 0, "scale": { "x": 1.0, "y": 1.0 }, "visible": true }',
+            '        ]',
+            '      }',
+            '    }',
+            '  ]',
+            '}'
+          )
+          $scenePath = Join-Path $obsRoot 'config\obs-studio\basic\scenes\Smoke.json'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $scenePath) | Out-Null
+          $sceneLines | Set-Content -Path $scenePath -Encoding utf8
+
+          $profileLines = @(
+            '[General]',
+            'Name=Smoke',
+            '[Video]',
+            'BaseCX=1920',
+            'BaseCY=1080',
+            'OutputCX=1920',
+            'OutputCY=1080',
+            'FPSCommon=30',
+            '[Output]',
+            'Mode=Simple',
+            '[SimpleOutput]',
+            'RecQuality=Small',
+            'RecFormat=mkv',
+            'RecFormat2=mkv',
+            'FilePath=C:\smoke-test\recordings'
+          )
+          $profilePath = Join-Path $obsRoot 'config\obs-studio\basic\profiles\Smoke\basic.ini'
+          New-Item -ItemType Directory -Force -Path (Split-Path -Parent $profilePath) | Out-Null
+          $profileLines | Set-Content -Path $profilePath -Encoding ascii
+          "OBS_ROOT=$obsRoot" >> $env:GITHUB_ENV
+          Write-Host "scene + profile written under $obsRoot"
+
+      - name: Run OBS headless and record 🎬
+        run: |
+          $proc = Start-Process -FilePath $env:OBS_EXE -ArgumentList '--portable','--collection','Smoke','--profile','Smoke','--startrecording','--minimize-to-tray' -PassThru
+          Write-Host "OBS started, pid $($proc.Id); recording for 25 s..."
+          Start-Sleep -Seconds 25
+          if (-not $proc.HasExited) {
+            Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue
+            Write-Host 'OBS stopped.'
+          } else {
+            Write-Host "OBS already exited (exit code $($proc.ExitCode))."
+          }
+          Start-Sleep -Seconds 3
+          Get-ChildItem -Recurse -Path C:\smoke-test\recordings -ErrorAction SilentlyContinue | Select-Object FullName, Length | Write-Host
+
+      - name: Verify log + recording 🔍
+        run: |
+          $verdict = 'PASS'
+          $notes = @()
+          $logDir = Join-Path $env:OBS_ROOT 'config\obs-studio\logs'
+          $logFile = Get-ChildItem -Path $logDir -Filter *.txt -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $logFile) {
+            $verdict = 'ENV-BLOCKED'
+            $notes += 'No OBS log file was produced — OBS did not start / could not initialize video on this runner.'
+          } else {
+            $log = Get-Content -Path $logFile.FullName -Raw -ErrorAction SilentlyContinue
+            Copy-Item -Path $logFile.FullName -Destination smoke/obs-log.txt -Force
+            $mustHave = @('loaded v1.0.6', 'effect loaded: motion-blur.effect', 'flow pipeline initialized', 'flow first completed a frame')
+            foreach ($line in $mustHave) {
+              if ($log -notmatch [regex]::Escape($line)) { $verdict = 'FAIL'; $notes += "OBS log is MISSING: $line" }
+            }
+            $mustNotHave = @('X3004', 'undeclared identifier', 'gs_effect_loop: Technique', 'effect parameter missing', 'flow pipeline DISABLED', 'render pass failed', 'texrender_cur begin failed', "draw_pass: technique")
+            foreach ($line in $mustNotHave) {
+              if ($log -match [regex]::Escape($line)) { $verdict = 'FAIL'; $notes += "OBS log contains forbidden line: $line" }
+            }
+            if ($log -match 'Failed to initialize video|D3D11.*[Ff]ailed|Could not initialize Direct3D') {
+              if ($verdict -eq 'PASS') { $verdict = 'ENV-BLOCKED' }
+              $notes += 'OBS log shows a video/D3D11 initialization failure (runner has no usable GPU adapter).'
+            }
+          }
+
+          $rec = Get-ChildItem -Path C:\smoke-test\recordings -Filter *.mkv -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $rec) { $rec = Get-ChildItem -Path "$env:USERPROFILE\Videos" -Filter *.mkv -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1 }
+          if (-not $rec -or $rec.Length -lt 50000) {
+            if ($verdict -eq 'PASS') { $verdict = 'FAIL' }
+            $notes += 'No usable recording file was produced (missing or < 50 KB).'
+          } else {
+            Copy-Item -Path $rec.FullName -Destination smoke/recording.mkv -Force
+            $dur = (ffprobe -v error -show_entries format=duration -of csv=p=0 $rec.FullName).Trim()
+            if ([double]$dur -lt 5) { $verdict = 'FAIL'; $notes += "Recording is too short: ${dur}s." }
+            ffmpeg -hide_banner -i $rec.FullName -vf signalstats -f null - 2> smoke/stats.txt
+            $yavgs = Select-String -Path smoke/stats.txt -Pattern 'YAVG=([0-9.]+)' | ForEach-Object { [double]$_.Matches.Groups[1].Value }
+            $avgY = ($yavgs | Measure-Object -Average).Average
+            $notes += "Recording overall mean luma (YAVG): $([math]::Round($avgY, 2)) over $($yavgs.Count) frames (0 = black)."
+            if ($avgY -le 5) { $verdict = 'FAIL'; $notes += 'Recording is BLACK overall (mean luma <= 5).' }
+            ffmpeg -hide_banner -i $rec.FullName -vf "select=eq(n\,0),signalstats" -frames:v 1 -f null - 2> smoke/first.txt
+            $firstY = Select-String -Path smoke/first.txt -Pattern 'YAVG=([0-9.]+)' | Select-Object -First 1 | ForEach-Object { [double]$_.Matches.Groups[1].Value }
+            $notes += "First recorded frame mean luma (YAVG): $firstY (0 = black on enable)."
+            if ($null -eq $firstY -or $firstY -le 5) { $verdict = 'FAIL'; $notes += 'FIRST frame is BLACK (filter enabled -> black from frame 1).' }
+            ffmpeg -hide_banner -i $rec.FullName -vf blackdetect=d=1.0:pix_th=0.05 -f null - 2> smoke/blackdetect.txt
+            $bd = Select-String -Path smoke/blackdetect.txt -Pattern 'black_duration' | Select-Object -First 5 | ForEach-Object { $_.Line }
+            if ($bd) { $notes += "blackdetect: $($bd -join ' | ')" } else { $notes += 'blackdetect: no black segments >= 1 s.' }
+          }
+
+          $result = @("HEAVY TUNE Motion Blur v1.0.6 — headless OBS smoke test", "Verdict: $verdict", '') + $notes
+          $result | Set-Content -Path smoke/smoke-result.txt -Encoding utf8
+          $result | ForEach-Object { Write-Host $_ }
+          "## Headless OBS smoke test — $verdict" >> $env:GITHUB_STEP_SUMMARY
+          $notes | ForEach-Object { "- $_" >> $env:GITHUB_STEP_SUMMARY }
+          if ($verdict -ne 'PASS') { throw "Smoke test verdict: $verdict (see smoke-result.txt and the uploaded OBS log / recording)." }
+
+      - name: Upload smoke artifacts 📡
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-test-1.0.6-${{ github.sha }}
+          path: smoke/
+          if-no-files-found: warn
