@@ -132,10 +132,13 @@ jobs:
             ${{ github.workspace }}/*.tar.xz
 
   smoke-test:
-    # v1.0.6: headless OBS smoke test (the user demanded the build be
-    # TESTED BY US before delivery). Portable OBS 33.0.3 + the built
-    # plugin, a media source playing generated moving footage + a
-    # color source, both with the filter on, record ~25 s, then check
+    # v1.0.7: headless OBS smoke test (the user demanded the build be
+    # TESTED BY US before delivery). Runs even when the Ubuntu package
+    # step fails — see the always() condition below; the Windows
+    # artifact is what it needs, and a missing artifact fails the job
+    # at the download step with a clear error. Portable OBS 33.0.3 +
+    # the built plugin, a media source playing generated moving footage
+    # + a color source, both with the filter on, record ~25 s, then check
     # (a) the OBS log for the load/flow lines with no X3004 and
     # (b) the recording is NOT black — overall and on the FIRST frame.
     # Non-blocking by design (continue-on-error): the verdict is
@@ -143,7 +146,7 @@ jobs:
     # and recording are uploaded for inspection. A FAIL or
     # ENV-BLOCKED verdict must be read from the job, not assumed away.
     name: Headless OBS Smoke Test 🧪
-    if: github.ref_type == 'tag'
+    if: ${{ always() && github.ref_type == 'tag' }}
     runs-on: windows-2022
     needs: build-project
     timeout-minutes: 25
@@ -282,7 +285,7 @@ jobs:
           } else {
             $log = Get-Content -Path $logFile.FullName -Raw -ErrorAction SilentlyContinue
             Copy-Item -Path $logFile.FullName -Destination smoke/obs-log.txt -Force
-            $mustHave = @('loaded v1.0.6', 'effect loaded: motion-blur.effect', 'flow pipeline initialized', 'flow first completed a frame')
+            $mustHave = @('loaded v1.0.7', 'effect loaded: motion-blur.effect', 'flow pipeline initialized', 'flow first completed a frame')
             foreach ($line in $mustHave) {
               if ($log -notmatch [regex]::Escape($line)) { $verdict = 'FAIL'; $notes += "OBS log is MISSING: $line" }
             }
@@ -319,7 +322,7 @@ jobs:
             if ($bd) { $notes += "blackdetect: $($bd -join ' | ')" } else { $notes += 'blackdetect: no black segments >= 1 s.' }
           }
 
-          $result = @("HEAVY TUNE Motion Blur v1.0.6 — headless OBS smoke test", "Verdict: $verdict", '') + $notes
+          $result = @("HEAVY TUNE Motion Blur v1.0.7 — headless OBS smoke test", "Verdict: $verdict", '') + $notes
           $result | Set-Content -Path smoke/smoke-result.txt -Encoding utf8
           $result | ForEach-Object { Write-Host $_ }
           "## Headless OBS smoke test — $verdict" >> $env:GITHUB_STEP_SUMMARY
@@ -330,6 +333,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-test-1.0.6-${{ github.sha }}
+          name: smoke-test-1.0.7-${{ github.sha }}
           path: smoke/
           if-no-files-found: warn

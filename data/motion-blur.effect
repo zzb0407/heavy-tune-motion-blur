@@ -1,6 +1,9 @@
-// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.6
+// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.7
 // Dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
+//
+// v1.0.7: CI-only change (the smoke-test job now runs even when the
+// Ubuntu package step fails); no shader changes since v1.0.6.
 //
 // v1.0.6 fixes (independent review of v1.0.5 + black-screen audit):
 //   * PSGray weights luma by alpha, PSGray/PSLK carry the source

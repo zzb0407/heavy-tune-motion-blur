@@ -1,4 +1,6 @@
 // heavy-tune-motion-blur — Real-time Motion Blur filter for OBS Studio
+// v1.0.7: CI-only change (the smoke-test job now runs even when the
+// Ubuntu package step fails); no C++ changes since v1.0.6.
 // v1.0.6: the 8 independent-review items + the black-screen audit.
 //   * draw_pass() disables blending + clears the target and returns
 //     true only if a shader pass actually executed (no more

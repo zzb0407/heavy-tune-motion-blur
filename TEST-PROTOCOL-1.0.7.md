@@ -1,4 +1,4 @@
-# HEAVY TUNE Motion Blur v1.0.6 — Test Protocol (run on the user's PC)
+# HEAVY TUNE Motion Blur v1.0.7 — Test Protocol (run on the user's PC)
 
 This document is for the user to run on their own PC (OBS Studio 33.0.3,
 1080p60, RTX 4070 Ti). No part of this protocol was run on the build VM —
@@ -7,6 +7,11 @@ report): portable OBS 33.0.3 on a Windows runner, media source + color
 source, ~25 s recording, log + non-black frame checks. That smoke test
 is the strongest check runnable without the user's machine; everything
 below is still **to be measured** on real footage, not claimed.
+
+v1.0.7 is the v1.0.6 code with one CI-only fix: the headless smoke-test
+job now runs even when the Ubuntu package step fails (the 1.0.6 run
+skipped the smoke test because the Ubuntu failure failed the whole
+build job it depends on). No shader or C++ changes in v1.0.7.
 
 v1.0.6 fixes the 8 items from the independent review of v1.0.5, plus the
 black screen reported on the user's machine (filter enabled → picture
@@ -43,15 +48,15 @@ LAST). The old order ("§0 and §10 first") contradicted §10's own text
    in total: either `%ProgramData%\obs-studio\plugins\
    heavy-tune-motion-blur\` or `%APPDATA%\obs-studio\plugins\
    heavy-tune-motion-blur\`, not both. Replace the plugin folder with
-   the v1.0.6 DLL zip contents (do NOT delete your existing plugin
+   the v1.0.7 DLL zip contents (do NOT delete your existing plugin
    backup; install into a copy or keep the old folder aside).
 2. Open OBS, add the filter **实时动态模糊** to a 1080p60 gameplay source.
 3. Open the OBS log (`%APPDATA%\obs-studio\logs\`) after starting OBS and
    confirm these lines exist:
-   - `[heavy-tune-motion-blur] loaded v1.0.6`
+   - `[heavy-tune-motion-blur] loaded v1.0.7`
    - `[heavy-tune-motion-blur] effect loaded: motion-blur.effect`
    - `[heavy-tune-motion-blur] created: flow pipeline initialized ...`
-     (v1.0.6 rewords this: "initialized", NOT "available" — the init
+     (v1.0.7 rewords this: "initialized", NOT "available" — the init
      line alone is not proof the flow works.)
    - There must be NO `error X3004`, NO `undeclared identifier`, NO
      `effect parameter missing` warning and NO `flow pipeline DISABLED`
@@ -59,7 +64,7 @@ LAST). The old order ("§0 and §10 first") contradicted §10's own text
      Fallback) compile only if none of those lines appear — the log is
      the only proof; the CI build compiles C++ only and never proves
      the shaders compile.
-   - **v1.0.6 gate, specific to this release:** the log must NOT contain
+   - **v1.0.7 gate, specific to this release:** the log must NOT contain
      `draw_pass: technique` (a technique executed zero passes) and must
      NOT contain `render pass failed`. If either appears, the release
      has failed its gate even if the picture looks fine — send the log.
@@ -208,7 +213,7 @@ LAST). The old order ("§0 and §10 first") contradicted §10's own text
 
 This tests the v1.0.5 alpha fix (debug views 2 and 3 no longer force
 alpha to 1.0; the blurred output and fallback already preserved it)
-and the v1.0.6 alpha flow mask (transparent pixels carry no flow).
+and the v1.0.7 alpha flow mask (transparent pixels carry no flow).
 
 1. Add a source with transparency to the scene — e.g. a PNG image with
    a transparent background, a lower-third graphic, or a browser source
@@ -224,7 +229,7 @@ and the v1.0.6 alpha flow mask (transparent pixels carry no flow).
 4. Also check Debug view = **Motion vectors** on the transparent
    source: moving transparent pixels show flow colors; fully
    transparent pixels show nothing (they carry no motion), never an
-   opaque magenta/gray block. (v1.0.6: hidden RGB in transparent
+   opaque magenta/gray block. (v1.0.7: hidden RGB in transparent
    areas must not create false flow, and Dilate must not spread it.)
 
 ## 11. Texture-fetch failure — log-watch only (cannot be forced)
@@ -244,7 +249,7 @@ once. What you can do:
 
 ## 12. Deliberate effect failure — the raw frame must survive
 
-This tests the v1.0.4 null-effect fix (kept in v1.0.5 and v1.0.6). Do
+This tests the v1.0.4 null-effect fix (kept in v1.0.5 and v1.0.7). Do
 it LAST, after §0–§11 pass, so a good install is the baseline.
 
 1. Close OBS.
@@ -286,7 +291,7 @@ it LAST, after §0–§11 pass, so a good install is the baseline.
 - §10: does a transparent source stay transparent in all debug views,
   with no false flow in fully transparent areas?
 - Which of §1–§9 passed / failed, with screenshots of the debug views.
-- The OBS log lines: `loaded v1.0.6`, `flow pipeline initialized`,
+- The OBS log lines: `loaded v1.0.7`, `flow pipeline initialized`,
   `flow first completed a frame`, `GPU timing ...` lines, any `scene
   cut detected` lines, and any `WARNING`/`ERROR` lines from
   `[heavy-tune-motion-blur]`.
