@@ -258,7 +258,7 @@ static void filter_update(void *data, obs_data_t *settings)
 
 	blog(LOG_INFO,
 	     LOG_TAG
-	     " update: blur=%.2f shutter=%.0f threshold=%.2f px/frame decay=%.2f only_moving=%d debug=%d taps=%d",
+	     " update: blur=%.2f shutter=%.0f threshold=%.2f px/frame decay=%.2f only_when_moving=%d debug=%d taps=%d",
 	     f->blur_amount, f->shutter_degrees, f->motion_threshold,
 	     f->decay, f->only_when_moving ? 1 : 0, f->debug_mode,
 	     quality_to_taps(f->sampling_quality));

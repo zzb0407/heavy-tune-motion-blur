@@ -1,6 +1,15 @@
-// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.4
+// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.5
 // Dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
+//
+// v1.0.5 fix: the static-protection uniform is named
+// `only_when_moving` (was `only_moving` in v1.0.4), matching the name
+// the C++ looks up with gs_effect_get_param_by_name. The v1.0.4 name
+// mismatch made the lookup fail, disabled the flow pipeline, and the
+// filter silently ran the temporal fallback. tools/
+// check-effect-params.py now checks the names on every CI run.
+// Debug views 2 and 3 also preserve the input alpha (cur.a) instead
+// of forcing 1.0, so transparent sources stay transparent.
 //
 // v1.0.4 fix: declares `uniform float4x4 ViewProj;`. OBS's effect
 // parser (libobs/graphics/effect-parser.c, ep_makeshaderstring) only
@@ -43,7 +52,7 @@ uniform float blur_amount;
 uniform float shutter;
 uniform float motion_threshold;
 uniform float decay;
-uniform float only_moving;
+uniform float only_when_moving;
 uniform float debug_mode;
 uniform float sample_taps;
 uniform float first_frame;
@@ -217,7 +226,7 @@ float4 PSBlur(VertData v_in) : TARGET
 		float4 prv = image2.Sample(textureSampler, uv);
 		float d = length(cur.rgb - prv.rgb);
 		float e = clamp(d * 6.0, 0.0, 1.0);
-		return float4(e, e * 0.6, e * 0.2, 1.0);
+		return float4(e, e * 0.6, e * 0.2, cur.a);
 	}
 
 	// Flow at this pixel (backward flow, 1/4-res px -> full-res px)
@@ -233,19 +242,19 @@ float4 PSBlur(VertData v_in) : TARGET
 	// magnitude in brightness.
 	if (debug_mode > 2.5 && debug_mode < 3.5) {
 		if (mag < motion_threshold) {
-			return float4(0.12, 0.12, 0.14, 1.0);
+			return float4(0.12, 0.12, 0.14, cur.a);
 		}
 		float2 fwd3 = flow_fwd.Sample(textureSampler,
 					      uv + v * texel).xy * 4.0;
 		float err3 = length(v + fwd3);
 		if (err3 > 8.0 || res > 0.2) {
-			return float4(1.0, 0.0, 1.0, 1.0);
+			return float4(1.0, 0.0, 1.0, cur.a);
 		}
 		float2 d3 = v / max(mag, 0.0001);
 		float bright = 0.15 + 0.85 * clamp(mag / 32.0, 0.0, 1.0);
 		float3 col = float3(0.5 + 0.5 * d3.x, 0.5 + 0.5 * d3.y,
 				    0.5 - 0.5 * d3.x);
-		return float4(col * bright, 1.0);
+		return float4(col * bright, cur.a);
 	}
 
 	// ---- Normal / debug-4 blurred output ----
@@ -275,7 +284,7 @@ float4 PSBlur(VertData v_in) : TARGET
 	float consist = 1.0 - smoothstep(2.0, 8.0, err);
 	float conf = 1.0 - smoothstep(0.05, 0.20, res);
 	float prot = 1.0;
-	if (only_moving > 0.5) {
+	if (only_when_moving > 0.5) {
 		if (motion_threshold <= 0.001) {
 			prot = 1.0;
 		} else {

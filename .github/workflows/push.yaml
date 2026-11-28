@@ -18,8 +18,21 @@ jobs:
     permissions:
       contents: read
 
+  check-effect-params:
+    name: Check Effect Params 🔍
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout 📥
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Check Effect Parameter Names ☑️
+        run: python3 tools/check-effect-params.py
+
   build-project:
     name: Build Project 🧱
+    needs: check-effect-params
     uses: ./.github/workflows/build-project.yaml
     secrets: inherit
     permissions:
