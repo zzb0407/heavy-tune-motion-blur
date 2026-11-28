@@ -1,26 +1,43 @@
-# HEAVY TUNE Motion Blur v1.0.3 — Test Protocol (run on the user's PC)
+# HEAVY TUNE Motion Blur v1.0.4 — Test Protocol (run on the user's PC)
 
 This document is for the user to run on their own PC (OBS Studio 33.0.3,
 1080p60, RTX 4070 Ti). No part of this protocol was run on the build VM —
 there is no OBS there. Every result below is **to be measured**, not claimed.
 
-## 0. Setup
+v1.0.4 fixes two confirmed v1.0.3 bugs: (1) `motion-blur.effect` did not
+declare `uniform float4x4 ViewProj;`, so all six techniques failed to
+compile on OBS 33.0.3 (`error X3004: undeclared identifier 'ViewProj'`);
+(2) the null-effect render path returned before `run_fallback()`, so the
+fallback the report claimed did not actually run when the effect was NULL.
+Run §0 and §10 FIRST — they are the acceptance gate for this release.
+§1–§9 (unchanged from v1.0.3) verify the flow engine itself.
 
-1. Close OBS. Replace the plugin folder with the v1.0.3 DLL zip contents
+## 0. Setup + compile acceptance (the gate — do this first)
+
+1. Close OBS. Replace the plugin folder with the v1.0.4 DLL zip contents
    (do NOT delete your existing plugin backup; install into a copy or keep
    the old folder aside).
 2. Open OBS, add the filter **实时动态模糊** to a 1080p60 gameplay source.
 3. Open the OBS log (`%APPDATA%\obs-studio\logs\`) after starting OBS and
    confirm these lines exist:
-   - `[heavy-tune-motion-blur] loaded v1.0.3`
+   - `[heavy-tune-motion-blur] loaded v1.0.4`
    - `[heavy-tune-motion-blur] effect loaded: motion-blur.effect`
    - `[heavy-tune-motion-blur] created: flow pipeline available ...`
-   - There must be NO `effect parameter missing` warning and NO
-     `flow pipeline DISABLED` warning. If either appears, the filter is
-     running the temporal-accumulation fallback, not optical flow — stop
-     and report the log lines.
+   - There must be NO `error X3004`, NO `undeclared identifier`, NO
+     `effect parameter missing` warning and NO `flow pipeline DISABLED`
+     warning. All six techniques (Gray, LK, Dilate, CutScore, Blur,
+     Fallback) compile only if none of those lines appear — the log is
+     the only proof; the CI build compiles C++ only and never proves
+     the shaders compile.
+   - If any of those error lines appear, stop and send the log lines —
+     the release has failed its gate.
 4. Set: Blur Amount 0.65, Shutter 180, Motion Threshold 1.0 px/frame,
    Sampling Quality Medium (8 taps), Only-when-moving ON, Debug view Off.
+5. Enable/disable check: with the filter enabled the picture is normal
+   (original + blur on moving parts). Click the eye icon to disable the
+   filter — the picture must stay normal. Re-enable — normal again.
+   **Pass:** picture normal in all three states, no black frame at any
+   point. **Fail:** any black screen, freeze, or missing picture.
 
 ## 1. Original vs Motion Vectors comparison (the key check)
 
@@ -126,10 +143,42 @@ there is no OBS there. Every result below is **to be measured**, not claimed.
    the two — motion starts at the same moment on both.
    (The flow is backward flow, designed for zero added latency.)
 
-## 10. What to send back
+## 10. Deliberate effect failure — the raw frame must survive
 
+This tests the v1.0.4 null-effect fix. Do it AFTER §0–§9 pass, so a
+good install is the baseline.
+
+1. Close OBS.
+2. Go to the plugin folder
+   `%APPDATA%\obs-studio\plugins\heavy-tune-motion-blur\data\`
+   (or `%ProgramData%\obs-studio\plugins\heavy-tune-motion-blur\data\`
+   if you installed there) and rename `motion-blur.effect` to
+   `motion-blur.effect.BAK`. Do NOT delete it — you need it back.
+   (Alternative failure mode, same expected result: open the file in
+   Notepad, delete the first line, save.)
+3. Open OBS. The filter is still on the source from §0.
+4. **Expected picture:** the source shows the RAW frame normally —
+   no black screen, no freeze, no missing picture. Toggle the filter
+   off and on with the eye icon: picture stays normal in both states.
+5. **Expected log lines** (in the new OBS log):
+   - `[heavy-tune-motion-blur] failed to load motion-blur.effect`
+   - `[heavy-tune-motion-blur] created: flow pipeline UNAVAILABLE ...`
+   - `[heavy-tune-motion-blur] effect unavailable — showing raw frame`
+     (exactly once — it must not spam every frame)
+   - There must be NO crash, NO `render pass failed` spam.
+   **Fail:** black screen at any point, or the `effect unavailable`
+   line missing, or the line repeating every frame.
+6. Restore: close OBS, rename `motion-blur.effect.BAK` back to
+   `motion-blur.effect`, open OBS. The filter must work again:
+   the log shows `effect loaded: motion-blur.effect` and
+   `flow pipeline available`, and the blur is back.
+
+## 11. What to send back
+
+- §0 and §10 first: did all six techniques compile (log lines above)?
+  Did the deliberate-failure test show the raw frame?
 - Which of §1–§9 passed / failed, with screenshots of the debug views.
-- The OBS log lines: `loaded v1.0.3`, `flow pipeline available`,
+- The OBS log lines: `loaded v1.0.4`, `flow pipeline available`,
   `GPU timing ...` lines, any `scene cut detected` lines, and any
   `WARNING`/`ERROR` lines from `[heavy-tune-motion-blur]`.
 - OBS Stats numbers (rendering lag / encoding lag) and GPU memory delta.

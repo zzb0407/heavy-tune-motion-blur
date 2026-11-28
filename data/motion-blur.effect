@@ -1,6 +1,16 @@
-// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.2
+// motion-blur.effect — HEAVY TUNE Motion Blur v1.0.4
 // Dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
+//
+// v1.0.4 fix: declares `uniform float4x4 ViewProj;`. OBS's effect
+// parser (libobs/graphics/effect-parser.c, ep_makeshaderstring) only
+// emits declarations for uniforms the file itself declares, and
+// ep_compile_param records the ViewProj param so libobs can set it
+// per draw. Without this declaration every technique failed on
+// OBS 33.0.3 with `error X3004: undeclared identifier 'ViewProj'`.
+// This is the same declaration OBS's own bundled effects use
+// (e.g. chroma-key.effect) and the OBS docs list ViewProj as one of
+// the two universal effect parameters.
 //
 // What the flow does (per frame, driven from motion-blur-filter.cpp):
 //   Gray     — RGB -> luma, builds a 3-level pyramid (1/4, 1/8, 1/16)
@@ -19,6 +29,7 @@
 // PREVIOUS frame: sample positions p + v*t, t in [1 - angle/360, 1].
 // Blur length = |flow| * shutter / 360, exactly.
 
+uniform float4x4 ViewProj;
 uniform texture2d image;
 uniform texture2d image2;
 uniform texture2d previous_output;

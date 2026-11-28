@@ -1,6 +1,19 @@
 // heavy-tune-motion-blur — Real-time Motion Blur filter for OBS Studio
-// v1.0.2: dense optical flow (HLSL pyramid Lucas-Kanade, original
+// v1.0.4: dense optical flow (HLSL pyramid Lucas-Kanade, original
 // implementation) + vector-guided temporal sampling.
+//
+// v1.0.4 fixes (see BUILD-TEST-REPORT-1.0.4.md):
+//   * motion-blur.effect now declares `uniform float4x4 ViewProj;`
+//     (v1.0.3 failed to compile all six techniques on OBS 33.0.3 with
+//     X3004 undeclared identifier 'ViewProj').
+//   * Null-effect render path is now explicit: end() is always called
+//     after a successful begin(), and when the custom effect failed to
+//     load the filter draws the captured raw frame itself with the
+//     default effect and logs "effect unavailable — showing raw frame".
+//     The old code returned before run_fallback() with only the
+//     incidental end() draw as the passthrough.
+//   * The gray pyramid is built only on the flow path, so a pyramid
+//     failure can never block the temporal fallback.
 //
 // Pipeline per frame (shaders in data/motion-blur.effect):
 //   1. capture the source into texrender_cur
@@ -266,6 +279,12 @@ static gs_eparam_t *find_param(gs_effect_t *fx, const char *name,
 
 static void cache_effect_params(struct motion_blur_filter *f)
 {
+	// Defensive: this is only called with a loaded effect, but a
+	// NULL effect must never be dereferenced here.
+	if (!f->effect) {
+		f->flow_available = false;
+		return;
+	}
 	gs_effect_t *fx = f->effect;
 	bool missing = false;
 	f->p_image = find_param(fx, "image", &missing);
@@ -703,20 +722,31 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	// second time into texrender_cur because the flow passes need
 	// the input frame as a texture. That is one redundant pass, kept
 	// for now — correctness first, optimize later.
+	//
+	// v1.0.4: a failed texrender_cur begin used to return BEFORE
+	// obs_source_process_filter_end, so nothing was drawn at all
+	// (black screen). The capture is now tolerant: on failure we
+	// continue with cur_tex == NULL and let end() draw the raw
+	// frame; the flow/fallback paths are skipped below.
 	if (!obs_source_process_filter_begin(f->source, GS_RGBA,
 					     OBS_ALLOW_DIRECT_RENDERING)) {
 		f->frames_skipped++;
 		return;
 	}
 
+	gs_texture_t *cur_tex = NULL;
 	gs_texrender_reset(f->texrender_cur);
-	if (!gs_texrender_begin(f->texrender_cur, width, height)) {
+	if (gs_texrender_begin(f->texrender_cur, width, height)) {
+		gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f,
+			 100.0f);
+		obs_source_video_render(target);
+		gs_texrender_end(f->texrender_cur);
+		cur_tex = gs_texrender_get_texture(f->texrender_cur);
+	} else {
+		blog(LOG_ERROR,
+		     LOG_TAG " texrender_cur begin failed, showing raw frame");
 		f->frames_skipped++;
-		return;
 	}
-	gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
-	obs_source_video_render(target);
-	gs_texrender_end(f->texrender_cur);
 
 	// 2. Finalize the filter exactly as OBS documents it: end()
 	// draws the filter's internal texrender (the raw input frame)
@@ -724,17 +754,40 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 	// blur effect must NEVER be passed to end() before its parameters
 	// are set — the old code did that, so the first pass ran with
 	// stale params. The raw frame drawn here is fully covered by the
-	// opaque output drawn in step 3/4, so it is only one wasted pass,
-	// not a visible artifact. If the blur effect failed to load, the
-	// raw frame drawn here is already the correct fallback output.
+	// opaque output drawn in step 4, so it is only one wasted pass,
+	// not a visible artifact.
+	//
+	// v1.0.4: end() is now ALWAYS reached after a successful begin()
+	// (the old code could return before it). Per libobs
+	// (obs-source.c): in bypass mode end() renders the target
+	// directly with the default effect; otherwise it draws the
+	// internal filter texrender's texture with the default effect.
+	// Either way the raw frame is on screen at this point.
 	obs_source_process_filter_end(f->source, effect, width, height);
 
-	if (!f->effect)
+	// 3. Null-effect passthrough (v1.0.4). The raw frame is already
+	// on screen from end(), but end() alone is not the guarantee:
+	// in texrender mode it draws nothing if OBS's internal texrender
+	// holds no texture. So when the custom effect failed to load (or
+	// the capture above failed) we ALSO draw our own captured frame
+	// with the default effect — the same pattern run_blur /
+	// run_fallback use — and log once. This path never touches
+	// f->effect, so a NULL effect cannot crash or black-screen.
+	if (!f->effect || !cur_tex) {
+		if (!f->effect && !f->effect_unavailable_logged) {
+			blog(LOG_WARNING,
+			     LOG_TAG " effect unavailable — showing raw frame");
+			f->effect_unavailable_logged = true;
+		}
+		if (cur_tex) {
+			gs_effect_t *def =
+				obs_get_base_effect(OBS_EFFECT_DEFAULT);
+			while (gs_effect_loop(def, "Draw")) {
+				gs_draw_sprite(cur_tex, 0, width, height);
+			}
+		}
 		return;
-
-	gs_texture_t *cur_tex = gs_texrender_get_texture(f->texrender_cur);
-	if (!cur_tex)
-		return;
+	}
 
 	bool use_flow = f->flow_available && width >= 64 && height >= 64;
 	if (!use_flow && !f->fallback_logged) {
@@ -745,26 +798,28 @@ static void filter_video_render(void *data, gs_effect_t *effect)
 		f->fallback_logged = true;
 	}
 
-	// 3. Gray pyramid (always built, so a return to the flow path is
-	// seamless). On the first frame, both pyramids come from the
-	// current frame, so the flow is ~0 and the blur weight is forced
-	// to 0 by the first_frame uniform.
-	if (!build_gray_pyramid(f, cur_tex, f->gray_cur)) {
-		blog(LOG_ERROR, LOG_TAG " gray pyramid build failed");
-		f->first_frame = true;
-		return;
-	}
-	if (f->first_frame &&
-	    !build_gray_pyramid(f, cur_tex, f->gray_prev)) {
-		blog(LOG_ERROR,
-		     LOG_TAG " previous-frame gray pyramid build failed");
-		f->first_frame = true;
-		return;
-	}
-
-	// 4. Flow path or fallback, timed separately.
+	// 4. Flow path or fallback, timed separately. The gray pyramid
+	// is built ONLY on the flow path (v1.0.4): in v1.0.3 it was built
+	// unconditionally, so a pyramid failure returned before
+	// run_fallback() and the fallback was unreachable in that case.
+	// On the first flow frame both pyramids come from the current
+	// frame, so the flow is ~0 and the blur weight is forced to 0 by
+	// the first_frame uniform.
 	bool ok = false;
 	if (use_flow) {
+		if (!build_gray_pyramid(f, cur_tex, f->gray_cur)) {
+			blog(LOG_ERROR, LOG_TAG " gray pyramid build failed");
+			f->first_frame = true;
+			return;
+		}
+		if (f->first_frame &&
+		    !build_gray_pyramid(f, cur_tex, f->gray_prev)) {
+			blog(LOG_ERROR,
+			     LOG_TAG
+			     " previous-frame gray pyramid build failed");
+			f->first_frame = true;
+			return;
+		}
 		if (f->timer_flow)
 			gs_timer_begin(f->timer_flow);
 		ok = run_flow(f);
